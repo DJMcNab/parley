@@ -110,7 +110,6 @@ pub(crate) fn shape_text<'a, B: Brush>(
             features_scratch,
             scale,
             variations: SmallVec::new(),
-            active_font: None,
             pending: None,
         };
         scx.shape_text(
@@ -156,7 +155,6 @@ struct FontSelector<'a, 's, B: Brush> {
     analysis: &'a Analysis,
     features_scratch: &'a mut Vec<RangedFeature>,
     variations: SmallVec<[FontVariation; 4]>,
-    active_font: Option<parley_engine::Font>,
     scale: f32,
     // The first cluster of the next run has already been tested.
     pending: Option<crate::font::Selection<'a>>,
@@ -171,24 +169,29 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
         let first = clusters.peek()?;
         let mut index = first.style_index();
         let style = &self.styles[usize::from(index)];
-        let mut query = Query::new(self.fcx, self.rcx, style);
+        let mut query = Query::new(self.fcx, self.rcx, style, self.instances);
         let selected = self
             .pending
             .take()
-            .or_else(|| query.select(first, segment.script))?;
+            .or_else(|| query.select(first, segment.script).cloned())?;
         clusters.advance();
         while let Some(cluster) = clusters.peek() {
             if index != cluster.style_index() {
                 index = cluster.style_index();
-                query = Query::new(self.fcx, self.rcx, &self.styles[usize::from(index)]);
+                query = Query::new(
+                    self.fcx,
+                    self.rcx,
+                    &self.styles[usize::from(index)],
+                    self.instances,
+                );
             }
             // Revisit higher-priority candidates, even if the current face
             // would cover this cluster too.
             let Some(next) = query.select(cluster, segment.script) else {
                 break;
             };
-            if !selected.same_run(&next) {
-                self.pending = Some(next);
+            if !selected.same_run(next) {
+                self.pending = Some(next.clone());
                 break;
             }
             clusters.advance();
@@ -253,12 +256,7 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
                 self.run_meta.push(meta);
                 index
             }) as u32;
-        let font = if self.variations.is_empty() {
-            self.active_font.insert(selected.resource.model().clone())
-        } else {
-            self.instances
-                .resolve_varied(selected.resource.model(), &self.variations)
-        };
+        let font = self.instances.resolve(&selected.resource, &self.variations);
         Some(ShapeOptions {
             font,
             user_data,

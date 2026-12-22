@@ -115,14 +115,14 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
     let mut variations = SmallVec::new();
 
     for (index, style) in styles.iter().enumerate() {
-        let font_metrics = Query::new(fcx, rcx, style)
-            .first_available()
+        let selected = Query::new(fcx, rcx, style, instances).first_available();
+        let font_metrics = selected
             .map(|font| {
                 font.variations(
                     rcx.variations(style.font_variations).unwrap_or_default(),
                     &mut variations,
                 );
-                let instance = instances.resolve(font.resource.model(), &variations);
+                let instance = instances.resolve(&font.resource, &variations);
                 FontMetrics::from_font(instance, style.font_size)
             })
             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));

@@ -10,7 +10,7 @@
 //! Some key types are:
 //!
 //! - [`FontContext`][] and [`LayoutContext`][] are resources which should be shared globally (or at coarse-grained boundaries).
-//!   - [`FontContext`][] is a registry of author-provided fonts, shareable across workers.
+//!   - [`FontContext`][] is a registry of author-provided and optional system fonts, shareable across workers.
 //!   - [`LayoutContext`][] is scratch space that allows for reuse of allocations between layouts.
 //! - Builders for creating a [`Layout`][]:
 //!   - [`RangedBuilder`][]: styles specified as a flat `Vec` of property spans
@@ -37,7 +37,7 @@
 //! // Create a FontContext (font database) and LayoutContext (scratch space).
 //! // These are both intended to be constructed rarely (perhaps even once per app):
 //! let mut font_cx = FontContext::new();
-//! // Supply the font bytes before layout. There is no system discovery in this spike.
+//! // Supply the font bytes before layout. Alternatively, use FontContext::with_system_fonts().
 //! let roboto = include_bytes!("../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
 //! font_cx.register_fonts(parley::Blob::new(std::sync::Arc::new(&roboto[..])));
 //! let mut layout_cx = LayoutContext::new();
@@ -92,7 +92,7 @@
 //!   This is useful for `no_std` environments.
 //!   However, note that the `libm` crate is not as efficient as the standard library.
 //! - `bytemuck`: Forwarded to [`parlance`][] which then implements traits from `bytemuck` on its types.
-//! - `system`: Compatibility alias for `std`; no system font backends in this spike.
+//! - `system`: Enable `FontContext::with_system_fonts()` for installed fonts and platform fallback.
 //! - `complex-scripts`: Enable dictionary-based line and word breaking for complex scripts (CJK, Thai, Khmer, Lao, Myanmar).
 //!   When disabled, a lightweight segmenter is used that falls back to character-level breaks for those scripts.
 //!   See [`DictionaryProvider`][] for full details.

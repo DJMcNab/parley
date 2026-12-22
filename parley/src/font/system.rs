@@ -7,12 +7,13 @@
 //! an author shadows the same name.
 
 use alloc::vec::Vec;
-use smallvec::{SmallVec, smallvec};
 use parlance::{FontWeight, FontWidth, GenericFamily, Language, Script};
 use read_fonts::{model::attribute::Style, types::Tag};
+use smallvec::{SmallVec, smallvec};
 
 use super::descriptors::{FaceStyle, InstalledDescriptors};
 use super::{DescriptorRange, FontDescriptors, FontResource, StyleDescriptor};
+use crate::FontData;
 
 /// Opaque identifier for an installed family, owned by a [`SystemFonts`] provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,7 +21,7 @@ pub struct SystemFamily(pub u32);
 
 /// Opaque identifier for an installed face, owned by a [`SystemFonts`] provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SystemFaceId(pub u32);
+pub struct SystemFaceId(pub u64);
 
 /// Lightweight metadata for one face in an installed family, before opening bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,8 +48,9 @@ pub trait SystemFonts: Send + Sync {
     /// Append face metadata for `family` without opening font bytes.
     fn faces(&self, family: SystemFamily, out: &mut Vec<SystemFace>);
 
-    /// Open (or retrieve from cache) the font bytes for a single chosen face.
-    fn open(&self, face: SystemFaceId) -> Option<FontResource>;
+    /// Return the chosen face's bytes and collection index. Reuse the blob ID
+    /// while the bytes are unchanged so each layout worker can reuse its model.
+    fn open(&self, face: SystemFaceId) -> Option<FontData>;
 
     /// Append script/language fallback families in platform preference order.
     ///
@@ -68,7 +70,7 @@ impl SystemFonts for Empty {
     }
     fn generic(&self, _: GenericFamily, _: &mut Vec<SystemFamily>) {}
     fn faces(&self, _: SystemFamily, _: &mut Vec<SystemFace>) {}
-    fn open(&self, _: SystemFaceId) -> Option<FontResource> {
+    fn open(&self, _: SystemFaceId) -> Option<FontData> {
         None
     }
     fn fallback(&self, _: Script, _: Option<Language>, _: &mut Vec<SystemFamily>) {}
@@ -81,38 +83,48 @@ impl InstalledDescriptors {
     /// Extract intrinsic CSS Fonts 4 matching capabilities from an opened font resource.
     pub fn from_resource(resource: &FontResource) -> Self {
         let font = resource.model();
-        let attrs = font.default_attributes();
         let axes = font.axes();
-        let width = axes.get_by_tag(Tag::new(b"wdth")).map_or_else(
+        let range = |tag| {
+            let axis = axes.get_by_tag(Tag::new(tag))?;
+            Some((axis.min_value(), axis.max_value()))
+        };
+        Self::from_parts(
+            font.default_attributes(),
+            range(b"wdth"),
+            range(b"wght"),
+            range(b"slnt"),
+            range(b"ital"),
+        )
+    }
+
+    pub(super) fn from_parts(
+        attrs: read_fonts::model::attribute::Attributes,
+        width: Option<(f32, f32)>,
+        weight: Option<(f32, f32)>,
+        slant: Option<(f32, f32)>,
+        ital: Option<(f32, f32)>,
+    ) -> Self {
+        let width = width.map_or_else(
             || FontWidth::from_ratio(attrs.width.ratio()).into(),
-            |a| {
+            |(min, max)| {
                 DescriptorRange::new(
-                    FontWidth::from_percentage(a.min_value()),
-                    FontWidth::from_percentage(a.max_value()),
+                    FontWidth::from_percentage(min),
+                    FontWidth::from_percentage(max),
                 )
             },
         );
-        let weight = axes.get_by_tag(Tag::new(b"wght")).map_or_else(
+        let weight = weight.map_or_else(
             || FontWeight::new(attrs.weight.value()).into(),
-            |a| {
-                DescriptorRange::new(
-                    FontWeight::new(a.min_value()),
-                    FontWeight::new(a.max_value()),
-                )
-            },
+            |(min, max)| DescriptorRange::new(FontWeight::new(min), FontWeight::new(max)),
         );
-        let slant = axes.get_by_tag(Tag::new(b"slnt"));
-        let ital = axes.get_by_tag(Tag::new(b"ital"));
         let has_ital_axis = ital.is_some();
-        let italic = ital
-            .as_ref()
-            .map_or(attrs.style == Style::Italic, |a| a.max_value() >= 1.);
-        let style = if let Some(axis) = slant {
+        let italic = ital.map_or(attrs.style == Style::Italic, |(_, max)| max >= 1.);
+        let style = if let Some((min, max)) = slant {
             FaceStyle::Slanted {
-                angle: DescriptorRange::new(-axis.max_value(), -axis.min_value()),
+                angle: DescriptorRange::new(-max, -min),
                 italic,
             }
-        } else if italic && ital.is_none_or(|a| a.min_value() > 0.) {
+        } else if italic && ital.is_none_or(|(min, _)| min > 0.) {
             FaceStyle::Italic
         } else {
             let angle = match attrs.style {

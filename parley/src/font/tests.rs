@@ -60,6 +60,37 @@ fn subset(ch: char) -> FontFace {
     }
 }
 
+#[cfg(all(feature = "system", target_os = "macos"))]
+#[test]
+fn platform_fonts_match_and_share_resources_across_layouts() {
+    let fonts = FontContext::with_system_fonts().unwrap();
+    let system = &fonts.system;
+    let helvetica = system.named("helvetica").unwrap();
+    let mut families = vec![SystemFamily(u32::MAX)];
+    system.generic(GenericFamily::SansSerif, &mut families);
+    assert_eq!(families[1], helvetica);
+    let prefix = families.clone();
+    system.fallback(Script::from_bytes(*b"Hani"), None, &mut families);
+    assert!(families.starts_with(&prefix));
+    assert!(families.len() > prefix.len());
+    assert_eq!(system.fallback_for_text(&[], None), None);
+
+    let mut faces = Vec::new();
+    system.faces(helvetica, &mut faces);
+    assert!(faces.len() > 1);
+    let named = runs(&layout(&fonts, "Helvetica", "Hello"));
+    assert_eq!(named.len(), 1);
+    assert_eq!(runs(&layout(&fonts, "sans-serif", "Hello")), named);
+    let mut found = false;
+    for face in faces {
+        let opened = FontResource::new(system.open(face.id).unwrap()).unwrap();
+        assert_eq!(face.descriptors, InstalledDescriptors::from_resource(&opened));
+        found |= opened.blob_id() == named[0];
+    }
+    assert!(found, "layout should reuse the installed resource");
+    assert!(system.open(SystemFaceId(u64::MAX)).is_none());
+}
+
 #[test]
 fn reverse_composite_priority_and_reentry() {
     let mut fonts = FontContext::new();
@@ -231,7 +262,7 @@ impl Memory {
         for family in families {
             let mut ids = Vec::new();
             for (descriptors, resource) in family {
-                let id = SystemFaceId(faces.len() as u32);
+                let id = SystemFaceId(faces.len() as u64);
                 faces.push(LazyFace {
                     descriptors,
                     resource,
@@ -272,11 +303,11 @@ impl SystemFonts for Memory {
         }
     }
 
-    fn open(&self, id: SystemFaceId) -> Option<FontResource> {
+    fn open(&self, id: SystemFaceId) -> Option<FontData> {
         let mut state = self.state.lock().unwrap();
         let face = &mut state.faces[id.0 as usize];
         face.opens += 1;
-        face.resource.clone()
+        face.resource.as_ref().map(FontResource::data)
     }
 
     fn fallback(&self, _: Script, _: Option<Language>, out: &mut Vec<SystemFamily>) {
@@ -286,6 +317,45 @@ impl SystemFonts for Memory {
     fn fallback_for_text(&self, text: &[char], _: Option<Language>) -> Option<SystemFamily> {
         (text == ['a']).then_some(SystemFamily(0))
     }
+}
+
+#[test]
+fn layout_worker_follows_provider_and_resource_changes() {
+    let latin = resource(REGULAR);
+    let other = resource(ARIMO);
+    let provider = |font: &FontResource| {
+        let face = (InstalledDescriptors::from_resource(font), Some(font.clone()));
+        FontContext::with_system(Memory::new(vec![vec![face]]).0)
+    };
+    let mut worker = LayoutContext::<()>::new();
+    let mut check = |fonts: &FontContext, expected: &FontResource| {
+        let mut builder = worker.ranged_builder(fonts, "a", 1., false);
+        builder.push_default(FontFamily::named("System"));
+        assert_eq!(runs(&builder.build("a")), [expected.blob_id()]);
+    };
+
+    // Both providers assign SystemFaceId(0) to their only face.
+    let mut fonts = provider(&latin);
+    check(&fonts, &latin);
+    check(&provider(&other), &other);
+    check(&fonts, &latin);
+
+    let id = add(&mut fonts, "System", FontFace::default(), &other);
+    check(&fonts, &other);
+    fonts.supply_face(id, latin.clone());
+    check(&fonts, &latin);
+}
+
+#[test]
+fn workers_share_bytes_but_reuse_only_their_own_models() {
+    let data = resource(REGULAR).data();
+    let mut worker = InstanceCache::default();
+    let a = worker.open(&data).unwrap();
+    let b = worker.open(&data).unwrap();
+    let c = InstanceCache::default().open(&data).unwrap();
+    assert!(core::ptr::eq(a.model().source(), b.model().source()));
+    assert!(!core::ptr::eq(a.model().source(), c.model().source()));
+    assert_eq!(a.data(), c.data());
 }
 
 #[test]

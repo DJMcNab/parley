@@ -12,7 +12,7 @@ use parley_engine::shape::{CharCluster, Coverage};
 use smallvec::SmallVec;
 
 use super::{
-    FaceId, Family, FontContext, FontFace, FontResource, Rule, Source,
+    FaceId, Family, FontContext, FontFace, FontResource, InstanceCache, Rule, Source,
     descriptors::*,
     matching,
     system::{SystemFace, SystemFaceId, SystemFamily},
@@ -95,7 +95,15 @@ impl<'a> Selection<'a> {
     }
 }
 
-#[derive(Clone)]
+// A cascade can grow while testing a cluster. Keep the winner's position
+// until the search finishes, then borrow it from the query.
+enum Pick {
+    Candidate(usize),
+    Emoji(usize),
+    Fallback(usize),
+    Text,
+}
+
 enum Candidate<'a> {
     Loaded(Selection<'a>),
     Generic(Selection<'a>),
@@ -134,6 +142,7 @@ impl<'a> SystemCascade<'a> {
         fonts: &'a FontContext,
         request: QueryAttributes,
         face_scratch: &mut Vec<SystemFace>,
+        instances: &mut InstanceCache,
         populate: impl FnOnce(&mut Vec<SystemFamily>),
     ) -> Option<&Selection<'a>> {
         let families = self.families.get_or_insert_with(|| {
@@ -144,7 +153,9 @@ impl<'a> SystemCascade<'a> {
         while self.resolved.len() <= index {
             let &id = families.get(self.next_family)?;
             self.next_family += 1;
-            if let Some(selection) = resolve_installed_family(fonts, request, id, face_scratch) {
+            if let Some(selection) =
+                resolve_installed_family(fonts, request, id, face_scratch, instances)
+            {
                 self.resolved.push(selection);
             }
         }
@@ -157,6 +168,7 @@ fn resolve_installed_family<'a>(
     request: QueryAttributes,
     family: SystemFamily,
     face_scratch: &mut Vec<SystemFace>,
+    instances: &mut InstanceCache,
 ) -> Option<Selection<'a>> {
     face_scratch.clear();
     fonts.system.faces(family, face_scratch);
@@ -167,9 +179,10 @@ fn resolve_installed_family<'a>(
             .map(|(i, face)| (i, matching::installed_key(face.descriptors, request)))
             .min_by(|a, b| a.1.0.cmp(&b.1.0))?;
         let face = face_scratch.swap_remove(best_idx);
-        if let Some(resource) = fonts.system.open(face.id) {
-            let matched =
-                matching::resolve_installed(matched, resource.model().axes(), request);
+        if let Some(data) = fonts.system.open(face.id)
+            && let Some(resource) = instances.open(&data)
+        {
+            let matched = matching::resolve_installed(matched, resource.model().axes(), request);
             return Some(Selection {
                 source: SourceId::System(face.id),
                 resource,
@@ -182,7 +195,8 @@ fn resolve_installed_family<'a>(
     None
 }
 
-pub(crate) struct Query<'a> {
+pub(crate) struct Query<'a, 'cache> {
+    instances: &'cache mut InstanceCache,
     fonts: &'a FontContext,
     families: &'a [Family],
     request: QueryAttributes,
@@ -195,17 +209,20 @@ pub(crate) struct Query<'a> {
     // One query never spans a script or language change.
     emoji: SystemCascade<'a>,
     fallback: SystemCascade<'a>,
+    text_fallback: Option<Selection<'a>>,
     face_scratch: Vec<SystemFace>,
 }
 
-impl<'a> Query<'a> {
+impl<'a, 'cache> Query<'a, 'cache> {
     pub(crate) fn new<B: Brush>(
         fonts: &'a FontContext,
         rcx: &'a ResolveContext,
         style: &ResolvedStyle<B>,
+        instances: &'cache mut InstanceCache,
     ) -> Self {
         Self {
             fonts,
+            instances,
             families: rcx.stack(style.font_family).unwrap_or_default(),
             request: QueryAttributes {
                 width: style.font_width,
@@ -220,12 +237,19 @@ impl<'a> Query<'a> {
             next_generic: 0,
             emoji: SystemCascade::new(),
             fallback: SystemCascade::new(),
+            text_fallback: None,
             face_scratch: Vec::new(),
         }
     }
 
     fn installed(&mut self, family: SystemFamily) -> Option<Selection<'a>> {
-        resolve_installed_family(self.fonts, self.request, family, &mut self.face_scratch)
+        resolve_installed_family(
+            self.fonts,
+            self.request,
+            family,
+            &mut self.face_scratch,
+            self.instances,
+        )
     }
 
     fn expand(&mut self, family: &Family) {
@@ -261,14 +285,16 @@ impl<'a> Query<'a> {
                 };
                 // Only the winning composite participates in coverage. Never
                 // fall back to another style (e.g. Regular) within this family.
-                for (id, rule) in rules
-                    .filter(|(_, r)| matching::rule_key(r.face.descriptors, self.request) == winner_key)
-                {
-                    self.candidates.push(match rule.resource() {
-                        None => Candidate::Deferred(rule),
-                        Some(resource) => Candidate::Loaded(Selection {
+                for (id, rule) in rules.filter(|(_, r)| {
+                    matching::rule_key(r.face.descriptors, self.request) == winner_key
+                }) {
+                    let Some(data) = rule.data() else {
+                        self.candidates.push(Candidate::Deferred(rule));
+                        continue;
+                    };
+                    if let Some(resource) = self.instances.open(data) {
+                        self.candidates.push(Candidate::Loaded(Selection {
                             source: SourceId::Rule(id),
-                            resource: resource.clone(),
                             face: Some(&rule.face),
                             request: self.request,
                             matched: matching::resolve_rule_member(
@@ -276,8 +302,9 @@ impl<'a> Query<'a> {
                                 resource.model().axes(),
                                 self.request,
                             ),
-                        }),
-                    });
+                            resource,
+                        }));
+                    }
                 }
             }
         }
@@ -323,7 +350,12 @@ impl<'a> Query<'a> {
                 self.fonts,
                 self.request,
                 &mut self.face_scratch,
-                |out| self.fonts.system.fallback(Script::from_bytes(*b"Latn"), self.language, out),
+                self.instances,
+                |out| {
+                    self.fonts
+                        .system
+                        .fallback(Script::from_bytes(*b"Latn"), self.language, out)
+                },
             )
             .cloned()
     }
@@ -332,7 +364,19 @@ impl<'a> Query<'a> {
         &mut self,
         cluster: &mut CharCluster,
         script: Script,
-    ) -> Option<Selection<'a>> {
+    ) -> Option<&Selection<'a>> {
+        match self.pick(cluster, script)? {
+            Pick::Candidate(i) => match &self.candidates[i] {
+                Candidate::Loaded(font) | Candidate::Generic(font) => Some(font),
+                Candidate::Deferred(_) => unreachable!("only loaded fonts can be selected"),
+            },
+            Pick::Emoji(i) => Some(&self.emoji.resolved[i]),
+            Pick::Fallback(i) => Some(&self.fallback.resolved[i]),
+            Pick::Text => self.text_fallback.as_ref(),
+        }
+    }
+
+    fn pick(&mut self, cluster: &mut CharCluster, script: Script) -> Option<Pick> {
         let private = cluster.chars().iter().any(|c| {
             matches!(c.ch as u32,
             0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
@@ -340,7 +384,7 @@ impl<'a> Query<'a> {
         let mut best = None;
         let mut coverage = Coverage::NONE;
         let mut requested = false;
-        let mut consider = |font: &Selection<'a>, cluster: &mut CharCluster| {
+        let mut consider = |pick: Pick, font: &Selection<'a>, cluster: &mut CharCluster| {
             let mut map = None;
             let value = cluster.calculate_coverage(|ch| {
                 font.includes(ch)
@@ -355,7 +399,7 @@ impl<'a> Query<'a> {
                 return false;
             }
             if best.is_none() || value > coverage {
-                best = Some(font.clone());
+                best = Some(pick);
                 coverage = value;
             }
             value.is_complete()
@@ -365,7 +409,7 @@ impl<'a> Query<'a> {
                 None => break,
                 Some(Candidate::Generic(_)) if private => continue,
                 Some(Candidate::Loaded(font) | Candidate::Generic(font)) => {
-                    if consider(font, cluster) {
+                    if consider(Pick::Candidate(i), font, cluster) {
                         return best;
                     }
                 }
@@ -395,11 +439,12 @@ impl<'a> Query<'a> {
                     self.fonts,
                     self.request,
                     &mut self.face_scratch,
+                    self.instances,
                     |out| self.fonts.system.generic(GenericFamily::Emoji, out),
                 ) else {
                     break;
                 };
-                if consider(font, cluster) {
+                if consider(Pick::Emoji(i), font, cluster) {
                     return best;
                 }
             }
@@ -410,11 +455,12 @@ impl<'a> Query<'a> {
                 self.fonts,
                 self.request,
                 &mut self.face_scratch,
+                self.instances,
                 |out| self.fonts.system.fallback(script, self.language, out),
             ) else {
                 break;
             };
-            if consider(font, cluster) {
+            if consider(Pick::Fallback(i), font, cluster) {
                 return best;
             }
         }
@@ -422,7 +468,8 @@ impl<'a> Query<'a> {
         if let Some(id) = self.fonts.system.fallback_for_text(&chars, self.language)
             && let Some(font) = self.installed(id)
         {
-            consider(&font, cluster);
+            consider(Pick::Text, &font, cluster);
+            self.text_fallback = Some(font);
         }
         best
     }

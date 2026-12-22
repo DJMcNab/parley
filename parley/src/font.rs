@@ -9,6 +9,8 @@
 
 mod descriptors;
 mod matching;
+#[cfg(feature = "system")]
+mod platform;
 mod query;
 mod system;
 
@@ -26,6 +28,8 @@ pub use descriptors::{
     DescriptorRange, FaceStyle, FontDescriptors, InstalledDescriptors, StyleDescriptor,
     UnicodeRangeSet,
 };
+#[cfg(feature = "system")]
+pub use platform::FontiqueSystem;
 pub(crate) use query::{Query, Selection};
 use system::Empty;
 pub use system::{SystemFace, SystemFaceId, SystemFamily, SystemFonts};
@@ -87,12 +91,14 @@ impl FontResource {
 
 struct CachedInstance {
     epoch: u64,
-    base: model::Font,
+    blob_id: u64,
+    index: u32,
     variations: Box<[FontVariation]>,
     instance: model::Font,
 }
 
-/// Small LRU cache of varied `read-fonts` instances shared by style metrics and shaping.
+/// Worker-local LRU for default and varied models. Blob IDs and collection
+/// indices identify the bytes even when switching font contexts or providers.
 #[derive(Default)]
 pub(crate) struct InstanceCache {
     entries: Vec<CachedInstance>,
@@ -102,57 +108,76 @@ pub(crate) struct InstanceCache {
 impl InstanceCache {
     const MAX_ENTRIES: usize = 16;
 
-    pub(crate) fn resolve<'a>(
-        &'a mut self,
-        base: &'a model::Font,
-        variations: &[FontVariation],
-    ) -> &'a model::Font {
-        if variations.is_empty() {
-            base
-        } else {
-            self.resolve_varied(base, variations)
-        }
+    fn open(&mut self, data: &FontData) -> Option<FontResource> {
+        let blob_id = data.data.id();
+        let font = self.get_or_insert(blob_id, data.index, &[], || {
+            FontResource::new(data.clone()).map(|resource| resource.font)
+        })?;
+        Some(FontResource {
+            font: font.clone(),
+            blob_id,
+        })
     }
 
-    /// Resolve a non-empty variation slice against `base`, returning a reference tied only to `self`.
-    pub(crate) fn resolve_varied(
+    pub(crate) fn resolve(
         &mut self,
-        base: &model::Font,
+        base: &FontResource,
         variations: &[FontVariation],
     ) -> &model::Font {
+        self.get_or_insert(base.blob_id, base.index(), variations, || {
+            // A long cascade can evict the selected base before shaping begins.
+            if variations.is_empty() {
+                return Some(base.font.clone());
+            }
+            Some(
+                base.font
+                    .instance_builder()
+                    .variations(variations.iter().map(|v| {
+                        model::Variation::new(
+                            read_fonts::types::Tag::new(&v.tag.to_bytes()),
+                            v.value,
+                        )
+                    }))
+                    .build(),
+            )
+        })
+        .expect("deriving an instance from an open face cannot fail")
+    }
+
+    fn get_or_insert(
+        &mut self,
+        blob_id: u64,
+        index: u32,
+        variations: &[FontVariation],
+        create: impl FnOnce() -> Option<model::Font>,
+    ) -> Option<&model::Font> {
         self.epoch += 1;
         let mut oldest_epoch = self.epoch;
         let mut oldest_index = 0;
         for (i, entry) in self.entries.iter().enumerate() {
-            if core::ptr::eq(base.source(), entry.base.source())
-                && &*entry.variations == variations
+            if entry.blob_id == blob_id && entry.index == index && &*entry.variations == variations
             {
                 let entry = &mut self.entries[i];
                 entry.epoch = self.epoch;
-                return &entry.instance;
+                return Some(&entry.instance);
             }
             if entry.epoch < oldest_epoch {
                 oldest_epoch = entry.epoch;
                 oldest_index = i;
             }
         }
-        let instance = base
-            .instance_builder()
-            .variations(variations.iter().map(|v| {
-                model::Variation::new(read_fonts::types::Tag::new(&v.tag.to_bytes()), v.value)
-            }))
-            .build();
         let entry = CachedInstance {
             epoch: self.epoch,
-            base: base.clone(),
+            blob_id,
+            index,
             variations: variations.into(),
-            instance,
+            instance: create()?,
         };
         if self.entries.len() < Self::MAX_ENTRIES {
-            &self.entries.push_mut(entry).instance
+            Some(&self.entries.push_mut(entry).instance)
         } else {
             self.entries[oldest_index] = entry;
-            &self.entries[oldest_index].instance
+            Some(&self.entries[oldest_index].instance)
         }
     }
 }
@@ -181,7 +206,7 @@ impl FontFace {
 enum Source {
     Unloaded(AtomicBool),
     Requested,
-    Loaded(FontResource),
+    Loaded(FontData),
     Failed,
 }
 
@@ -191,7 +216,7 @@ struct Rule {
 }
 
 impl Rule {
-    fn resource(&self) -> Option<&FontResource> {
+    fn data(&self) -> Option<&FontData> {
         match &self.source {
             Source::Loaded(font) => Some(font),
             _ => None,
@@ -264,7 +289,7 @@ impl FontContext {
 
     /// Supply or replace a declaration's resource without changing its priority.
     pub fn supply_face(&mut self, id: FaceId, resource: FontResource) {
-        self.rules[id.0].source = Source::Loaded(resource);
+        self.rules[id.0].source = Source::Loaded(resource.data());
     }
 
     /// Mark all sources exhausted. This family still shadows installed fonts.

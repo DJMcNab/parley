@@ -24,7 +24,7 @@ std = ["read-fonts/std", "parley_engine/std", "peniko/std", "parlance/std"]
 libm = ["read-fonts/libm", "parley_engine/libm", "peniko/libm", "dep:core_maths"]
 # Forwarded to `parlance`, which then implements traits from `bytemuck` on its types.
 bytemuck = ["parlance/bytemuck", "parley_engine/bytemuck"]
-system = ["std"]
+system = ["std", "dep:fontique_system"]
 # Enable dictionary-based line and word breaking for complex scripts (CJK, Thai, Khmer, Lao, Myanmar).
 # When disabled, a lightweight segmenter is used that falls back to character-level breaks for those scripts.
 complex-scripts = ["parley_engine/complex-scripts"]
@@ -33,7 +33,8 @@ complex-scripts = ["parley_engine/complex-scripts"]
 smallvec = { workspace = true }
 linebender_resource_handle = { workspace = true }
 read-fonts = { workspace = true }
-unicase = "2.10.0"
+unicase = { workspace = true }
+fontique_system = { path = "../fontique_system", optional = true }
 parlance = { workspace = true }
 parley_engine = { workspace = true }
 core_maths = { version = "0.1.1", optional = true }

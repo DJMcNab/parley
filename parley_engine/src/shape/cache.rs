@@ -11,9 +11,29 @@ pub(crate) fn same_face(a: &Font, b: &Font) -> bool {
     core::ptr::eq(a.source(), b.source())
 }
 
-/// Whether two fonts represent the same opened face at the same variation location.
+/// Layout workers may independently open the same face over shared bytes.
+/// For shaped output (unlike plan reuse), those instances are equivalent.
 pub(crate) fn same_instance(a: &Font, b: &Font) -> bool {
-    same_face(a, b) && a.normalized_coords() == b.normalized_coords()
+    use alloc::sync::Arc;
+    use read_fonts::model::{Blob, Kind, Source};
+
+    if !same_face(a, b) {
+        let (Source::Blob(Blob::Shared(x)), Source::Blob(Blob::Shared(y))) =
+            (a.source(), b.source())
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(x, y) {
+            return false;
+        }
+        match (a.kind(), b.kind()) {
+            (Kind::Sfnt(_, i), Kind::Sfnt(_, j)) | (Kind::Cff(_, i), Kind::Cff(_, j)) if i == j => {
+            }
+            (Kind::Type1(_), Kind::Type1(_)) => {}
+            _ => return false,
+        }
+    }
+    a.normalized_coords() == b.normalized_coords()
 }
 
 #[test]
