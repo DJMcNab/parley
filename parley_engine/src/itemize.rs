@@ -76,7 +76,7 @@ impl Analysis {
     ///
     /// The text is divided at `shaping_boundaries` (see
     /// [`Shaper::shape_text`](crate::Shaper::shape_text)) and further divided into segments of
-    /// constant bidi level and script.
+    /// constant bidi level and script. Each inline object forms a separate segment.
     ///
     /// Characters that don't have a particular script have their script resolved based on
     /// surrounding context (see [`Segment::script`]).
@@ -143,6 +143,7 @@ impl Itemizer<'_> {
                 self.bidi_levels[0]
             };
             let mut script = self.char_info[0].script;
+            let is_object = self.char_info[0].is_inline_object();
 
             if !real_script(script) {
                 // This is a very simple heuristic, where if a character does not have a "real
@@ -163,6 +164,7 @@ impl Itemizer<'_> {
             if bidi_level != item_bidi_level
                 || script != self.current_script
                 || shaping_boundary == Some(self.char_indices.offset())
+                || (item_char_len != 0 && is_object)
             {
                 break;
             }
@@ -175,8 +177,8 @@ impl Itemizer<'_> {
 
             item_char_len += 1;
 
-            if self.char_info.is_empty() {
-                // The text is now empty, so we're finished.
+            if is_object || self.char_info.is_empty() {
+                // Inline objects must form their own runs.
                 break;
             }
         }
@@ -281,6 +283,26 @@ mod tests {
         assert_eq!(items[0].range.char_range, (0..3).into());
         assert_eq!(items[1].range.byte_range, (3..6).into());
         assert_eq!(items[1].range.char_range, (3..6).into());
+    }
+
+    #[test]
+    fn inline_objects_form_individual_segments() {
+        let text = "a\u{fffc}\u{fffc}b";
+        let mut analysis = Analysis::new();
+        Analyzer::new().analyze(
+            text,
+            &AnalysisOptions {
+                inline_objects: &[crate::InlineObject::new(1), crate::InlineObject::new(4)],
+                ..Default::default()
+            },
+            &mut analysis,
+            &crate::AnalysisDataSources::default(),
+        );
+        let mut itemizer = analysis.itemize(text, &[]);
+        let parts: Vec<_> = core::iter::from_fn(|| itemizer.next())
+            .map(|segment| &text[segment.range.byte_range])
+            .collect();
+        assert_eq!(parts, ["a", "\u{fffc}", "\u{fffc}", "b"]);
     }
 
     #[test]

@@ -262,7 +262,7 @@ impl ShapedText {
     /// [`ShapedRun::characters_range`] indexes into this. The nth [`Character`] corresponds exactly
     /// to the nth character of the source text (in the Unicode scalar value sense). This contains
     /// every character of the source text unless shaping was aborted due to
-    /// [`FontSelector::select_font`][crate::FontSelector::select_font] failing to return a font.
+    /// [`FontSelector::select_fonts`][crate::FontSelector::select_fonts] returning early.
     #[inline(always)]
     pub fn characters(&self) -> &[Character] {
         &self.characters
@@ -674,9 +674,8 @@ pub(crate) mod tests {
     use parley_data::Properties;
 
     use crate::{
-        Analysis, AnalysisOptions, Analyzer, ClusterCursor, Font, FontSelector, RangedFeature,
-        ShapeOptions, Shaper, analysis::requires_font_coverage, itemize::Segment,
-        shape::CharCluster,
+        Analysis, AnalysisOptions, Analyzer, Font, FontSelector, RangedFeature, SegmentShaper,
+        ShapeOptions, Shaper, analysis::requires_font_coverage, shape::CharCluster,
     };
 
     use super::ShapedText;
@@ -726,27 +725,25 @@ pub(crate) mod tests {
     }
 
     impl<F: SelectFont> FontSelector for TestSelector<'_, F> {
-        fn select_font(
-            &mut self,
-            _segment: &Segment,
-            clusters: &mut ClusterCursor<'_>,
-        ) -> Option<ShapeOptions<'_>> {
-            let font = self.fonts.select_font(clusters.peek()?);
-            clusters.advance();
-            while let Some(next) = clusters.peek() {
-                if !core::ptr::eq(self.fonts.select_font(next), font) {
-                    break;
+        fn select_fonts(&mut self, runs: &mut SegmentShaper<'_>) {
+            while let Some(first) = runs.peek() {
+                let font = self.fonts.select_font(first);
+                runs.advance();
+                while let Some(next) = runs.peek() {
+                    if !core::ptr::eq(self.fonts.select_font(next), font) {
+                        break;
+                    }
+                    runs.advance();
                 }
-                clusters.advance();
+                runs.shape_run(ShapeOptions {
+                    font,
+                    user_data: 0,
+                    font_size: 32.0,
+                    point_size: 32.0,
+                    language: None,
+                    features: self.run_features.next().copied().unwrap_or_default(),
+                });
             }
-            Some(ShapeOptions {
-                font,
-                user_data: 0,
-                font_size: 32.0,
-                point_size: 32.0,
-                language: None,
-                features: self.run_features.next().copied().unwrap_or_default(),
-            })
         }
     }
 

@@ -51,12 +51,12 @@ impl RangedFeature {
     }
 }
 
-/// Shaping options for one font run, returned by [`FontSelector::select_font`].
+/// Shaping options for one font run, passed to [`SegmentShaper::shape_run`].
 ///
 /// Put a shaping boundary wherever these options change independently of segment or font
 /// boundaries, see [`Shaper::shape_text`].
 pub struct ShapeOptions<'a> {
-    /// The selected font (already at the desired variation location) for this prefix.
+    /// The selected font (already at the desired variation location) for this run.
     pub font: &'a Font,
     /// Caller-defined metadata copied onto the resulting [`ShapedRun`][crate::ShapedRun].
     pub user_data: u32,
@@ -118,21 +118,21 @@ impl core::fmt::Debug for Shaper {
 }
 
 impl Shaper {
-
     /// Shape text into glyphs, overwriting `shaped_text`.
     ///
     /// The `text` passed in must be the same as used for producing `analysis`.
     ///
     /// Shaping first partitions the text into [`Segment`]s, which are slices with a constant bidi
-    /// level and script. You can also provide `shaping_boundaries` at which segments end. These are
-    /// byte indices in `text`, and should be used to split when shaping-relevant styles and
-    /// properties change (e.g. font size and language). They must be in strictly ascending order
-    /// and on character boundaries of `text`. See also
+    /// level and script. Each inline object forms its own segment. You can also provide
+    /// `shaping_boundaries` at which segments end. These are byte indices in `text`, and should
+    /// be used to split when shaping-relevant styles and properties change (e.g. font size and
+    /// language). They must be in strictly ascending order and on character boundaries of `text`.
+    /// See also
     /// [`AnalysisOptions::grapheme_segmentation_resets`](crate::AnalysisOptions::grapheme_segmentation_resets).
     ///
     /// Each segment is then further split into 'font runs', which are maximal slices of the segment
-    /// with a given font, resolved using [`FontSelector::select_font`].
-    /// Each selected prefix is shaped with its returned options, producing one
+    /// with a given font, resolved using [`FontSelector::select_fonts`].
+    /// Each call to [`SegmentShaper::shape_run`] produces one
     /// [`ShapedRun`][crate::ShapedRun].
     ///
     /// `char_style_indices` holds per-character style indices; these are copied onto
@@ -153,7 +153,7 @@ impl Shaper {
     ///
     /// # Panics
     ///
-    /// Panics under the conditions documented on the methods of [`FontSelector`].
+    /// Panics under the conditions documented on [`SegmentShaper::shape_run`].
     pub fn shape_text(
         &mut self,
         text: &str,
@@ -161,7 +161,7 @@ impl Shaper {
         // TODO: rename to something like `user_data` (s.t. we don't assume it's a style per se).
         char_style_indices: &[u16],
         shaping_boundaries: &[usize],
-        mut select_font: impl FontSelector,
+        mut selector: impl FontSelector,
         produce_safe_to_concat_flags: bool,
         shaped_text: &mut ShapedText,
     ) {
@@ -178,22 +178,28 @@ impl Shaper {
 
         let mut itemizer = analysis.itemize(text, shaping_boundaries);
         while let Some(segment) = itemizer.next() {
-            if shape_segment(
-                self,
+            let start_byte = segment.range.byte_range.start;
+            let start_char = segment.range.char_range.start;
+            let mut runs = SegmentShaper {
+                shaper: self,
                 text,
-                &segment,
-                &mut select_font,
-                analysis.char_info(),
+                segment: &segment,
+                hb_script: script_to_harfrust(segment.script),
+                char_info: analysis.char_info(),
                 char_style_indices,
                 shaped_text,
-            )
-            .is_err()
-            {
-                // Abort on error. This happens iff `FontSelector::select_font` failed to return a
-                // font. By aborting we ensure `ShapedText` covers the source text contiguously (as
-                // we need a font to construct `ShapedRun`).
-                return;
+                run: TextRange {
+                    byte_range: (start_byte..start_byte).into(),
+                    char_range: (start_char..start_char).into(),
+                },
+                next_byte: start_byte,
+                next_char: start_char,
             };
+            selector.select_fonts(&mut runs);
+            // Don't leave a hole in ShapedText if the selector ran out of fonts.
+            if runs.run.char_range.start != segment.range.char_range.end {
+                return;
+            }
         }
         debug_assert_eq!(
             shaped_text.characters().len(),
@@ -203,53 +209,96 @@ impl Shaper {
     }
 }
 
-/// Shape one segment.
-///
-/// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
-/// returned `None`.
-fn shape_segment<S: FontSelector>(
-    scx: &mut Shaper,
-    text: &str,
-    segment: &Segment,
-    select_font: &mut S,
-    char_info: &[CharInfo],
-    char_style_indices: &[u16],
-    shaped_text: &mut ShapedText,
-) -> Result<(), ()> {
-    let text_range = segment.range.byte_range;
-    let char_range = segment.range.char_range;
+pub(crate) fn language_to_harfrust(language: Option<&Language>) -> Option<harfrust::Language> {
+    language.and_then(|lang| lang.as_str().parse::<harfrust::Language>().ok())
+}
 
-    let mut cursor = ClusterCursor {
-        text,
-        char_info,
-        char_style_indices,
-        cluster: &mut scx.char_cluster,
-        run: TextRange {
-            byte_range: (text_range.start..text_range.start).into(),
-            char_range: (char_range.start..char_range.start).into(),
-        },
-        end: char_range.end,
-        next_byte: text_range.start,
-        next_char: char_range.start,
-    };
+pub(crate) fn script_to_harfrust(script: parlance::Script) -> harfrust::Script {
+    harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
+        .unwrap_or(harfrust::Script::UNKNOWN)
+}
 
-    // Shaping inputs that are constant over the segment.
-    let direction = if segment.bidi_level.is_rtl() {
-        harfrust::Direction::RightToLeft
-    } else {
-        harfrust::Direction::LeftToRight
-    };
-    let hb_script = script_to_harfrust(segment.script);
+/// Builds contiguous font runs within one segment. Advance over the clusters of
+/// a run, then call [`Self::shape_run`] to shape it and start the next run.
+#[derive(Debug)]
+pub struct SegmentShaper<'a> {
+    shaper: &'a mut Shaper,
+    text: &'a str,
+    segment: &'a Segment,
+    hb_script: harfrust::Script,
+    char_info: &'a [CharInfo],
+    char_style_indices: &'a [u16],
+    shaped_text: &'a mut ShapedText,
+    run: TextRange,
+    next_byte: usize,
+    next_char: usize,
+}
 
-    while cursor.run.char_range.end < cursor.end {
-        cursor.run.byte_range.start = cursor.run.byte_range.end;
-        cursor.run.char_range.start = cursor.run.char_range.end;
-        let options = select_font.select_font(segment, &mut cursor).ok_or(())?;
-        let range = cursor.consumed();
+impl<'a> SegmentShaper<'a> {
+    /// The segment being split into font runs.
+    pub fn segment(&self) -> &'a Segment {
+        self.segment
+    }
+
+    /// Inspect the next cluster without including it in the current run.
+    #[inline]
+    pub fn peek(&mut self) -> Option<&mut CharCluster> {
+        let end = self.segment.range.char_range.end;
+        let start = self.run.char_range.end;
+        if start == end {
+            return None;
+        }
+        if start == self.next_char {
+            self.next_char += 1;
+            while self.next_char < end && !self.char_info[self.next_char].is_grapheme_start() {
+                self.next_char += 1;
+            }
+            let chars = self.text[self.next_byte..]
+                .chars()
+                .zip(start..self.next_char)
+                .map(|(ch, i)| (ch, self.char_info[i], self.char_style_indices[i]));
+            self.shaper.char_cluster.fill(chars, &mut self.next_byte);
+        }
+        Some(&mut self.shaper.char_cluster)
+    }
+
+    /// Consume a cluster, returning false at the end of the segment.
+    #[inline]
+    pub fn advance(&mut self) -> bool {
+        if self.run.char_range.end == self.next_char && self.peek().is_none() {
+            return false;
+        }
+        self.run.char_range.end = self.next_char;
+        self.run.byte_range.end = self.next_byte;
+        true
+    }
+
+    /// The text advanced over since the last call to [`Self::shape_run`].
+    pub fn run_range(&self) -> TextRange {
+        self.run
+    }
+
+    /// Shape the current run and begin a new one, preserving any peeked cluster.
+    /// Feature ranges are relative to the current run.
+    ///
+    /// # Panics
+    /// Panics if the run is empty or a feature range is empty or outside the run.
+    pub fn shape_run(&mut self, options: ShapeOptions<'_>) {
+        let range = self.run;
         assert!(
             !range.char_range.is_empty(),
-            "font selector must consume a non-empty prefix"
+            "cannot shape an empty font run"
         );
+        let scx = &mut *self.shaper;
+        let text = self.text;
+        let segment = self.segment;
+        let direction = if segment.bidi_level.is_rtl() {
+            harfrust::Direction::RightToLeft
+        } else {
+            harfrust::Direction::LeftToRight
+        };
+        let hb_script = self.hb_script;
+
         let instance = options.font;
         let language = language_to_harfrust(options.language.as_ref());
         let run_len = (range.char_range.end - range.char_range.start) as u32;
@@ -281,7 +330,7 @@ fn shape_segment<S: FontSelector>(
         let buffer = &mut scx.buffer;
         buffer.clear();
         buffer.set_cluster_level(harfrust::ClusterLevel::MonotoneCharacters);
-        buffer.set_flags(if shaped_text.has_safe_to_concat_flags {
+        buffer.set_flags(if self.shaped_text.has_safe_to_concat_flags {
             harfrust::BufferFlags::PRODUCE_UNSAFE_TO_CONCAT
         } else {
             harfrust::BufferFlags::empty()
@@ -317,96 +366,26 @@ fn shape_segment<S: FontSelector>(
         )
         .expect("buffer direction and script match the shape plan");
 
-        shaped_text.push_run(
+        self.shaped_text.push_run(
             text,
             range,
             segment,
             &options,
-            char_info,
-            char_style_indices,
+            self.char_info,
+            self.char_style_indices,
             buffer,
             &scx.features,
         );
-    }
-    Ok(())
-}
 
-pub(crate) fn language_to_harfrust(language: Option<&Language>) -> Option<harfrust::Language> {
-    language.and_then(|lang| lang.as_str().parse::<harfrust::Language>().ok())
-}
-
-pub(crate) fn script_to_harfrust(script: parlance::Script) -> harfrust::Script {
-    harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
-        .unwrap_or(harfrust::Script::UNKNOWN)
-}
-
-/// A segment prefix under consideration. Lookahead stays available to the next
-/// selection, even when the current run ends before the peeked cluster.
-#[derive(Debug)]
-pub struct ClusterCursor<'a> {
-    text: &'a str,
-    char_info: &'a [CharInfo],
-    char_style_indices: &'a [u16],
-    cluster: &'a mut CharCluster,
-    run: TextRange,
-    end: usize,
-    next_byte: usize,
-    next_char: usize,
-}
-
-impl ClusterCursor<'_> {
-    /// Peek at the next cluster. Inline objects must form their own runs.
-    pub fn peek(&mut self) -> Option<&mut CharCluster> {
-        let start = self.run.char_range.end;
-        if start == self.end
-            || (start != self.run.char_range.start
-                && (self.char_info[start].is_inline_object()
-                    || self.char_info[start - 1].is_inline_object()))
-        {
-            return None;
-        }
-        if start == self.next_char {
-            self.next_char += 1;
-            while self.next_char < self.end && !self.char_info[self.next_char].is_grapheme_start() {
-                self.next_char += 1;
-            }
-            let chars = self.text[self.next_byte..]
-                .chars()
-                .zip(start..self.next_char)
-                .map(|(ch, i)| (ch, self.char_info[i], self.char_style_indices[i]));
-            self.cluster.fill(chars, &mut self.next_byte);
-        }
-        Some(self.cluster)
-    }
-
-    /// Consume a cluster, returning false at a mandatory boundary.
-    pub fn advance(&mut self) -> bool {
-        if self.peek().is_none() {
-            return false;
-        }
-        self.run.char_range.end = self.next_char;
-        self.run.byte_range.end = self.next_byte;
-        true
-    }
-
-    /// The complete prefix consumed by this call to the selector.
-    pub fn consumed(&self) -> TextRange {
-        self.run
+        self.run.byte_range.start = range.byte_range.end;
+        self.run.char_range.start = range.char_range.end;
     }
 }
 
-/// Resolve each successive font run for [`Shaper::shape_text`].
+/// Resolve font runs for [`Shaper::shape_text`].
 pub trait FontSelector {
-    /// Consume a nonempty prefix of the remaining clusters and return its options.
-    /// Return `None` to abort shaping, leaving a contiguous partial result.
-    /// Feature ranges are relative to the consumed prefix.
-    ///
-    /// # Panics
-    /// The shaper panics if options are returned without consuming any clusters,
-    /// or if a feature range is empty or outside the prefix.
-    fn select_font(
-        &mut self,
-        segment: &Segment,
-        clusters: &mut ClusterCursor<'_>,
-    ) -> Option<ShapeOptions<'_>>;
+    /// Select fonts for one segment, calling [`SegmentShaper::shape_run`] for
+    /// each contiguous run in logical order. Returning before shaping the
+    /// entire segment aborts shaping, retaining only the runs already shaped.
+    fn select_fonts(&mut self, runs: &mut SegmentShaper<'_>);
 }

@@ -26,7 +26,6 @@
 //! # // We only compile this doctest because we don't have a font available.
 //! # use parley_engine::{Analysis, AnalysisOptions, Analyzer, Font, FontSelector, ShapedText, ShapeOptions, Shaper};
 //! # use parley_engine::shape::CharCluster;
-//! # use parley_engine::itemize::Segment;
 //! #
 //! # fn select_font_for(_cluster: &mut CharCluster) -> Option<&'static Font> {
 //! #     unimplemented!()
@@ -34,29 +33,31 @@
 //! #
 //! struct Selector;
 //!
+//! fn options(font: &Font) -> ShapeOptions<'_> {
+//!     ShapeOptions {
+//!         font,
+//!         user_data: 0,
+//!         font_size: 16.0,
+//!         point_size: 16.0,
+//!         language: None,
+//!         features: &[],
+//!     }
+//! }
+//!
 //! impl FontSelector for Selector {
-//!     fn select_font(
-//!         &mut self,
-//!         _segment: &Segment,
-//!         clusters: &mut parley_engine::ClusterCursor<'_>,
-//!     ) -> Option<ShapeOptions<'_>> {
-//!         let font = select_font_for(clusters.peek()?)?;
-//!         clusters.advance();
-//!         // Shape adjacent clusters together while they select the same font.
-//!         while let Some(cluster) = clusters.peek() {
-//!             if select_font_for(cluster).is_none_or(|next| !core::ptr::eq(next, font)) {
-//!                 break;
+//!     fn select_fonts(&mut self, runs: &mut parley_engine::SegmentShaper<'_>) {
+//!         let Some(mut font) = runs.peek().and_then(select_font_for) else { return };
+//!         runs.advance();
+//!         while let Some(cluster) = runs.peek() {
+//!             let Some(next) = select_font_for(cluster) else { break };
+//!             // Finish the previous run before including this cluster in the next one.
+//!             if !core::ptr::eq(next, font) {
+//!                 runs.shape_run(options(font));
+//!                 font = next;
 //!             }
-//!             clusters.advance();
+//!             runs.advance();
 //!         }
-//!         Some(ShapeOptions {
-//!             font,
-//!             user_data: 0,
-//!             font_size: 16.0,
-//!             point_size: 16.0,
-//!             language: None,
-//!             features: &[],
-//!         })
+//!         runs.shape_run(options(font));
 //!     }
 //! }
 //!
@@ -158,6 +159,4 @@ pub use analyzer::{AnalysisOptions, Analyzer, InlineObject, LineBreakConfig};
 pub use glyph::Glyph;
 pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
 pub use shape::shaped_text::{FontMetrics, ShapedRun, ShapedText};
-pub use shape::shaper::{
-    ClusterCursor, FontSelector, RangedFeature, ShapeOptions, Shaper,
-};
+pub use shape::shaper::{FontSelector, RangedFeature, SegmentShaper, ShapeOptions, Shaper};

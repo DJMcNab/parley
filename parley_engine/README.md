@@ -58,29 +58,31 @@ layout and styling.
 ```rust
 struct Selector;
 
+fn options(font: &Font) -> ShapeOptions<'_> {
+    ShapeOptions {
+        font,
+        user_data: 0,
+        font_size: 16.0,
+        point_size: 16.0,
+        language: None,
+        features: &[],
+    }
+}
+
 impl FontSelector for Selector {
-    fn select_font(
-        &mut self,
-        _segment: &Segment,
-        clusters: &mut parley_engine::ClusterCursor<'_>,
-    ) -> Option<ShapeOptions<'_>> {
-        let font = select_font_for(clusters.peek()?)?;
-        clusters.advance();
-        // Shape adjacent clusters together while they select the same font.
-        while let Some(cluster) = clusters.peek() {
-            if select_font_for(cluster).is_none_or(|next| !core::ptr::eq(next, font)) {
-                break;
+    fn select_fonts(&mut self, runs: &mut parley_engine::SegmentShaper<'_>) {
+        let Some(mut font) = runs.peek().and_then(select_font_for) else { return };
+        runs.advance();
+        while let Some(cluster) = runs.peek() {
+            let Some(next) = select_font_for(cluster) else { break };
+            // Finish the previous run before including this cluster in the next one.
+            if !core::ptr::eq(next, font) {
+                runs.shape_run(options(font));
+                font = next;
             }
-            clusters.advance();
+            runs.advance();
         }
-        Some(ShapeOptions {
-            font,
-            user_data: 0,
-            font_size: 16.0,
-            point_size: 16.0,
-            language: None,
-            features: &[],
-        })
+        runs.shape_run(options(font));
     }
 }
 

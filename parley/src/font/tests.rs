@@ -111,6 +111,22 @@ fn reverse_composite_priority_and_reentry() {
 }
 
 #[test]
+fn missing_font_flushes_only_the_contiguous_prefix() {
+    let mut fonts = FontContext::new();
+    let a = resource(REGULAR);
+    let b = resource(ARIMO);
+    add(&mut fonts, "Split", subset('f'), &a);
+    add(&mut fonts, "Split", subset('i'), &b);
+    add(&mut fonts, "Split", subset('α'), &a);
+
+    // Only 'x' has no eligible face. Finish the second run, but don't
+    // continue with the next segment even though it has a font.
+    let shaped = layout(&fonts, "Split", "fiixα");
+    assert_eq!(runs(&shaped), [a.data().data.id(), b.data().data.id()]);
+    assert_eq!(shaped.data.shaped_text.characters().len(), 3);
+}
+
+#[test]
 fn winning_style_does_not_fall_back_to_regular() {
     let mut fonts = FontContext::new();
     let first = resource(REGULAR);

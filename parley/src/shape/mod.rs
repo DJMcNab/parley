@@ -4,9 +4,9 @@
 //! Text shaping implementation using `harfrust`for shaping
 //! and `icu` for text analysis.
 
-use crate::font::{InstanceCache, Query};
+use crate::font::{InstanceCache, Query, Selection};
 use alloc::vec::Vec;
-use parley_engine::{Analysis, ClusterCursor, RangedFeature, ShapeOptions, Shaper};
+use parley_engine::{Analysis, RangedFeature, SegmentShaper, ShapeOptions, Shaper};
 use smallvec::SmallVec;
 
 use super::layout::Layout;
@@ -110,7 +110,6 @@ pub(crate) fn shape_text<'a, B: Brush>(
             features_scratch,
             scale,
             variations: SmallVec::new(),
-            pending: None,
         };
         scx.shape_text(
             text,
@@ -156,43 +155,45 @@ struct FontSelector<'a, 's, B: Brush> {
     features_scratch: &'s mut Vec<RangedFeature>,
     variations: SmallVec<[FontVariation; 4]>,
     scale: f32,
-    // The first cluster of the next run has already been tested.
-    pending: Option<crate::font::Selection<'a>>,
 }
 
 impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
-    fn select_font(
-        &mut self,
-        segment: &parley_engine::itemize::Segment,
-        clusters: &mut ClusterCursor<'_>,
-    ) -> Option<ShapeOptions<'_>> {
-        let first = clusters.peek()?;
+    fn select_fonts(&mut self, runs: &mut SegmentShaper<'_>) {
+        let script = runs.segment().script;
+        let Some(first) = runs.peek() else { return };
         let mut index = first.style_index();
-        let style = &self.styles[usize::from(index)];
-        self.query.set_style(style);
-        let selected = self.pending.take().or_else(|| {
-            self.query
-                .select(first, segment.script, self.instances)
-                .cloned()
-        })?;
-        clusters.advance();
-        while let Some(cluster) = clusters.peek() {
+        self.query.set_style(&self.styles[usize::from(index)]);
+        let Some(mut selected) = self.query.select(first, script, self.instances).cloned() else {
+            return;
+        };
+        runs.advance();
+
+        while let Some(cluster) = runs.peek() {
             if index != cluster.style_index() {
                 index = cluster.style_index();
                 self.query.set_style(&self.styles[usize::from(index)]);
             }
             // Revisit higher-priority candidates, even if the current face
             // would cover this cluster too.
-            let Some(next) = self.query.select(cluster, segment.script, self.instances) else {
+            let Some(next) = self.query.select(cluster, script, self.instances) else {
                 break;
             };
             if !selected.same_run(next) {
-                self.pending = Some(next.clone());
-                break;
+                let next = next.clone();
+                self.shape_run(runs, &selected);
+                selected = next;
             }
-            clusters.advance();
+            runs.advance();
         }
-        let run = clusters.consumed();
+        self.shape_run(runs, &selected);
+    }
+}
+
+impl<B: Brush> FontSelector<'_, '_, B> {
+    fn shape_run(&mut self, runs: &mut SegmentShaper<'_>, selected: &Selection<'_>) {
+        let segment = runs.segment();
+        let run = runs.run_range();
+        let style = &self.styles[usize::from(self.char_style_indices[run.char_range.start])];
         let style_features = self.rcx.features(style.font_features).unwrap_or(&[]);
 
         let whole_run = (0..(run.char_range.end - run.char_range.start) as u32).into();
@@ -253,7 +254,7 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
                 index
             }) as u32;
         let font = self.instances.resolve(&selected.resource, &self.variations);
-        Some(ShapeOptions {
+        runs.shape_run(ShapeOptions {
             font,
             user_data,
             language: style.locale,
@@ -262,6 +263,6 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
             // dividing the scale back out.
             point_size: style.font_size / self.scale,
             features: self.features_scratch.as_slice(),
-        })
+        });
     }
 }

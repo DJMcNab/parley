@@ -960,8 +960,8 @@ mod tests {
     use alloc::vec;
 
     use crate::{
-        Analysis, AnalysisOptions, Analyzer, ClusterCursor, Font, FontSelector, ShapeOptions,
-        ShapedText, Shaper, itemize::Segment,
+        Analysis, AnalysisOptions, Analyzer, Font, FontSelector, SegmentShaper, ShapeOptions,
+        ShapedText, Shaper,
     };
 
     const ROBOTO: &[u8] =
@@ -973,20 +973,16 @@ mod tests {
     }
 
     impl FontSelector for SingleFont {
-        fn select_font(
-            &mut self,
-            _segment: &Segment,
-            clusters: &mut ClusterCursor<'_>,
-        ) -> Option<ShapeOptions<'_>> {
-            while clusters.advance() {}
-            Some(ShapeOptions {
+        fn select_fonts(&mut self, runs: &mut SegmentShaper<'_>) {
+            while runs.advance() {}
+            runs.shape_run(ShapeOptions {
                 font: &self.font,
                 user_data: 0,
                 font_size: 32.0,
                 point_size: 32.0,
                 language: None,
                 features: &[],
-            })
+            });
         }
     }
 
