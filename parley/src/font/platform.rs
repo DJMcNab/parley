@@ -8,8 +8,8 @@ use fontique_system::{FamilyIndex, SystemFonts as Catalog};
 use hashbrown::HashMap;
 use parlance::{GenericFamily, Language, Script};
 use std::{
+    ffi::{OsStr, OsString},
     io,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -36,14 +36,15 @@ pub struct FontiqueSystem {
 #[derive(Default)]
 struct FileCache {
     clock: u64,
-    files: HashMap<PathBuf, (u64, Arc<CachedFile>)>,
+    // Not `PathBuf`, because hashing one parses its components. This is looked up often.
+    files: HashMap<OsString, (u64, Arc<CachedFile>)>,
 }
 
 impl FileCache {
     // Bound mappings, not faces: a TTC containing many faces is still one file.
     const CAPACITY: usize = 128;
 
-    fn get(&mut self, path: &Path) -> Arc<CachedFile> {
+    fn get(&mut self, path: &OsStr) -> Arc<CachedFile> {
         self.clock += 1;
         if let Some((used, file)) = self.files.get_mut(path) {
             *used = self.clock;
@@ -55,7 +56,7 @@ impl FileCache {
         }
         let file = Arc::new(CachedFile::new());
         self.files
-            .insert(path.to_path_buf(), (self.clock, file.clone()));
+            .insert(path.to_os_string(), (self.clock, file.clone()));
         file
     }
 }
@@ -119,7 +120,7 @@ impl SystemFonts for FontiqueSystem {
         let faces = self.catalog.faces(self.catalog.family_at(family)?);
         let face = faces.get(slot)?;
         // No I/O under the global lock. Only workers opening the same file wait.
-        let file = self.files.lock().unwrap().get(&face.path);
+        let file = self.files.lock().unwrap().get(face.path.as_os_str());
         let data = file.get_or_init(|| face.map_file().map(Blob::new));
         Some(FontData::new(data.clone()?, face.index))
     }
@@ -148,14 +149,14 @@ impl SystemFonts for FontiqueSystem {
 #[test]
 fn file_cache_evicts_the_least_recently_used_mapping() {
     let mut cache = FileCache::default();
-    let hot = cache.get(Path::new("hot.ttc"));
-    let cold = cache.get(Path::new("cold.ttf"));
+    let hot = cache.get(OsStr::new("hot.ttc"));
+    let cold = cache.get(OsStr::new("cold.ttf"));
     for i in 2..FileCache::CAPACITY {
-        cache.get(Path::new(&alloc::format!("{i}.ttf")));
+        cache.get(OsStr::new(&alloc::format!("{i}.ttf")));
     }
-    assert!(Arc::ptr_eq(&hot, &cache.get(Path::new("hot.ttc"))));
-    cache.get(Path::new("new.ttf"));
+    assert!(Arc::ptr_eq(&hot, &cache.get(OsStr::new("hot.ttc"))));
+    cache.get(OsStr::new("new.ttf"));
     assert_eq!(cache.files.len(), FileCache::CAPACITY);
-    assert!(Arc::ptr_eq(&hot, &cache.get(Path::new("hot.ttc"))));
-    assert!(!Arc::ptr_eq(&cold, &cache.get(Path::new("cold.ttf"))));
+    assert!(Arc::ptr_eq(&hot, &cache.get(OsStr::new("hot.ttc"))));
+    assert!(!Arc::ptr_eq(&cold, &cache.get(OsStr::new("cold.ttf"))));
 }

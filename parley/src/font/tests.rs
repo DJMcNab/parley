@@ -474,6 +474,32 @@ fn lazy_system_provider_opens_only_winning_faces_and_retries_open_failure() {
     }
 }
 
+/// Runs can be very short, so the cascade must not be resolved again for each of them.
+#[test]
+fn font_query_is_shared_by_the_whole_layout() {
+    let latin = resource(REGULAR);
+    let arabic = resource(include_bytes!(
+        "../../../parley_dev/assets/fonts/noto_fonts/NotoKufiArabic-Regular.otf"
+    ));
+    let family = |font: &FontResource| {
+        vec![(InstalledDescriptors::from_resource(font), Some(font.clone()))]
+    };
+    let (system, state) = Memory::new(vec![family(&latin), family(&arabic)]);
+    let fonts = FontContext::with_system(system);
+
+    let text = "aبaبaب";
+    let mut cx = LayoutContext::<()>::new();
+    let mut builder = cx.ranged_builder(&fonts, text, 1., false);
+    builder.push_default(StyleProperty::FontFamily("serif".into()));
+    // This doesn't affect font selection.
+    builder.push(StyleProperty::Underline(true), 3..6);
+    assert_eq!(runs(&builder.build(text)).len(), 6);
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.faces[0].opens, 1);
+    assert_eq!(state.faces[1].opens, 1);
+}
+
 #[test]
 fn matching_order_is_width_then_style_then_weight() {
     use descriptors::QueryAttributes;

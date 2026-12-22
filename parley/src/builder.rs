@@ -15,6 +15,7 @@ use parlance::BaseDirection;
 use parley_engine::break_overrides::LineBreakOverrideFn;
 use parley_engine::{AnalysisDataSources, DictionaryProvider, InlineObject};
 
+use crate::font::Query;
 use crate::inline_box::{FloatedBox, InlineBox, LayoutInlineBox};
 use crate::resolve::{ResolvedStyle, StyleRun};
 use crate::util::resolve_range;
@@ -667,10 +668,11 @@ fn build_into_layout<B: Brush>(
         .styles
         .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
 
+    let mut query = Query::new(fcx, &lcx.rcx);
     {
         super::shape::shape_text(
             &lcx.rcx,
-            fcx,
+            &mut query,
             &lcx.style_table,
             &lcx.shaping_splits,
             &lcx.analysis,
@@ -685,7 +687,7 @@ fn build_into_layout<B: Brush>(
 
     crate::layout::style_metrics::resolve_style_metrics(
         &lcx.rcx,
-        fcx,
+        &mut query,
         &lcx.style_table,
         &mut lcx.instances,
         options.quantize,

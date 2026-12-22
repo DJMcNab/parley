@@ -14,7 +14,7 @@ use super::resolve::{ResolveContext, ResolvedStyle, StyleRun};
 use super::style::{Brush, FontFeature};
 use crate::FloatedBox;
 use crate::text_spacing_trim::push_trim_features;
-use crate::{FontContext, FontData, Spacing};
+use crate::{FontData, Spacing};
 
 use parlance::{FontVariation, Synthesis, Tag};
 
@@ -78,7 +78,7 @@ pub(crate) fn push_shaping_boundaries<B: Brush>(
 
 pub(crate) fn shape_text<'a, B: Brush>(
     rcx: &'a ResolveContext,
-    fcx: &'a FontContext,
+    query: &mut Query<'a>,
     styles: &'a [ResolvedStyle<B>],
     shaping_splits: &[usize],
     analysis: &Analysis,
@@ -102,7 +102,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
             fonts: &mut layout.data.fonts,
             run_meta: &mut run_meta,
             instances,
-            fcx,
+            query,
             rcx,
             styles,
             char_style_indices,
@@ -148,12 +148,12 @@ struct FontSelector<'a, 's, B: Brush> {
     fonts: &'s mut Vec<FontData>,
     run_meta: &'s mut SmallVec<[(usize, Synthesis); 4]>,
     instances: &'s mut InstanceCache,
-    fcx: &'a FontContext,
+    query: &'s mut Query<'a>,
     rcx: &'a ResolveContext,
     styles: &'a [ResolvedStyle<B>],
-    char_style_indices: &'a [u16],
-    analysis: &'a Analysis,
-    features_scratch: &'a mut Vec<RangedFeature>,
+    char_style_indices: &'s [u16],
+    analysis: &'s Analysis,
+    features_scratch: &'s mut Vec<RangedFeature>,
     variations: SmallVec<[FontVariation; 4]>,
     scale: f32,
     // The first cluster of the next run has already been tested.
@@ -169,25 +169,21 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
         let first = clusters.peek()?;
         let mut index = first.style_index();
         let style = &self.styles[usize::from(index)];
-        let mut query = Query::new(self.fcx, self.rcx, style, self.instances);
-        let selected = self
-            .pending
-            .take()
-            .or_else(|| query.select(first, segment.script).cloned())?;
+        self.query.set_style(style);
+        let selected = self.pending.take().or_else(|| {
+            self.query
+                .select(first, segment.script, self.instances)
+                .cloned()
+        })?;
         clusters.advance();
         while let Some(cluster) = clusters.peek() {
             if index != cluster.style_index() {
                 index = cluster.style_index();
-                query = Query::new(
-                    self.fcx,
-                    self.rcx,
-                    &self.styles[usize::from(index)],
-                    self.instances,
-                );
+                self.query.set_style(&self.styles[usize::from(index)]);
             }
             // Revisit higher-priority candidates, even if the current face
             // would cover this cluster too.
-            let Some(next) = query.select(cluster, segment.script) else {
+            let Some(next) = self.query.select(cluster, segment.script, self.instances) else {
                 break;
             };
             if !selected.same_run(next) {

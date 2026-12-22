@@ -18,7 +18,7 @@ use super::{
     system::{SystemFace, SystemFaceId, SystemFamily},
 };
 use crate::{
-    resolve::{ResolveContext, ResolvedStyle},
+    resolve::{ResolveContext, Resolved, ResolvedStyle},
     style::Brush,
 };
 
@@ -121,19 +121,21 @@ impl Candidate<'_> {
 }
 
 /// Lazily memoized sequence of system fallback families, opening at most one face per reached family.
+#[derive(Default)]
 struct SystemCascade<'a> {
-    families: Option<Vec<SystemFamily>>,
-    resolved: SmallVec<[Selection<'a>; 2]>,
+    /// Whether [`Self::families`] was populated.
+    populated: bool,
+    families: Vec<SystemFamily>,
+    resolved: Vec<Selection<'a>>,
     next_family: usize,
 }
 
 impl<'a> SystemCascade<'a> {
-    fn new() -> Self {
-        Self {
-            families: None,
-            resolved: SmallVec::new(),
-            next_family: 0,
-        }
+    fn clear(&mut self) {
+        self.populated = false;
+        self.families.clear();
+        self.resolved.clear();
+        self.next_family = 0;
     }
 
     fn get(
@@ -145,13 +147,12 @@ impl<'a> SystemCascade<'a> {
         instances: &mut InstanceCache,
         populate: impl FnOnce(&mut Vec<SystemFamily>),
     ) -> Option<&Selection<'a>> {
-        let families = self.families.get_or_insert_with(|| {
-            let mut list = Vec::new();
-            populate(&mut list);
-            list
-        });
+        if !self.populated {
+            populate(&mut self.families);
+            self.populated = true;
+        }
         while self.resolved.len() <= index {
-            let &id = families.get(self.next_family)?;
+            let &id = self.families.get(self.next_family)?;
             self.next_family += 1;
             if let Some(selection) =
                 resolve_installed_family(fonts, request, id, face_scratch, instances)
@@ -195,64 +196,120 @@ fn resolve_installed_family<'a>(
     None
 }
 
-pub(crate) struct Query<'a, 'cache> {
-    instances: &'cache mut InstanceCache,
+/// The lazily resolved font cascade for the current style.
+///
+/// Use one query for a whole layout: resolving the cascade is expensive relative to testing a
+/// cluster against it, and shaped runs are often only a few characters long.
+pub(crate) struct Query<'a> {
     fonts: &'a FontContext,
+    rcx: &'a ResolveContext,
+    family_stack: Resolved<Family>,
     families: &'a [Family],
     request: QueryAttributes,
     language: Option<Language>,
-    // Memoize only the part of the cascade actually visited by this run.
-    candidates: SmallVec<[Candidate<'a>; 4]>,
+    // Only the part of the cascade that was actually visited.
+    candidates: Vec<Candidate<'a>>,
     next_family: usize,
     pending_generic: Vec<SystemFamily>,
     next_generic: usize,
-    // One query never spans a script or language change.
     emoji: SystemCascade<'a>,
     fallback: SystemCascade<'a>,
+    /// The script [`Self::fallback`] is for.
+    fallback_script: Option<Script>,
     text_fallback: Option<Selection<'a>>,
     face_scratch: Vec<SystemFace>,
 }
 
-impl<'a, 'cache> Query<'a, 'cache> {
-    pub(crate) fn new<B: Brush>(
-        fonts: &'a FontContext,
-        rcx: &'a ResolveContext,
-        style: &ResolvedStyle<B>,
-        instances: &'cache mut InstanceCache,
-    ) -> Self {
+impl<'a> Query<'a> {
+    /// Creates a query without any families. Call [`Self::set_style`] before selecting fonts.
+    pub(crate) fn new(fonts: &'a FontContext, rcx: &'a ResolveContext) -> Self {
         Self {
             fonts,
-            instances,
-            families: rcx.stack(style.font_family).unwrap_or_default(),
-            request: QueryAttributes {
-                width: style.font_width,
-                style: style.font_style,
-                weight: style.font_weight,
-                ..Default::default()
-            },
-            language: style.locale,
-            candidates: SmallVec::new(),
+            rcx,
+            family_stack: Resolved::default(),
+            families: &[],
+            request: QueryAttributes::default(),
+            language: None,
+            candidates: Vec::new(),
             next_family: 0,
             pending_generic: Vec::new(),
             next_generic: 0,
-            emoji: SystemCascade::new(),
-            fallback: SystemCascade::new(),
+            emoji: SystemCascade::default(),
+            fallback: SystemCascade::default(),
+            fallback_script: None,
             text_fallback: None,
             face_scratch: Vec::new(),
         }
     }
 
-    fn installed(&mut self, family: SystemFamily) -> Option<Selection<'a>> {
+    /// Selects fonts for `style` from now on.
+    ///
+    /// The cascade is kept if the styles only differ in ways that don't affect font selection.
+    pub(crate) fn set_style<B: Brush>(&mut self, style: &ResolvedStyle<B>) {
+        let request = QueryAttributes {
+            width: style.font_width,
+            style: style.font_style,
+            weight: style.font_weight,
+            ..Default::default()
+        };
+        if self.family_stack == style.font_family
+            && self.request == request
+            && self.language == style.locale
+        {
+            return;
+        }
+        self.family_stack = style.font_family;
+        self.families = self.rcx.stack(style.font_family).unwrap_or_default();
+        self.request = request;
+        self.language = style.locale;
+
+        // Styles can change every few characters, so keep the allocations.
+        self.candidates.clear();
+        self.next_family = 0;
+        self.pending_generic.clear();
+        self.next_generic = 0;
+        self.emoji.clear();
+        self.fallback.clear();
+        self.fallback_script = None;
+        self.text_fallback = None;
+    }
+
+    /// Returns the system fallback font at `index` in the cascade for `script`.
+    fn fallback(
+        &mut self,
+        index: usize,
+        script: Script,
+        instances: &mut InstanceCache,
+    ) -> Option<&Selection<'a>> {
+        if self.fallback_script != Some(script) {
+            self.fallback.clear();
+            self.fallback_script = Some(script);
+        }
+        self.fallback.get(
+            index,
+            self.fonts,
+            self.request,
+            &mut self.face_scratch,
+            instances,
+            |out| self.fonts.system.fallback(script, self.language, out),
+        )
+    }
+
+    fn installed(
+        &mut self,
+        family: SystemFamily,
+        instances: &mut InstanceCache,
+    ) -> Option<Selection<'a>> {
         resolve_installed_family(
             self.fonts,
             self.request,
             family,
             &mut self.face_scratch,
-            self.instances,
+            instances,
         )
     }
 
-    fn expand(&mut self, family: &Family) {
+    fn expand(&mut self, family: &Family, instances: &mut InstanceCache) {
         match family {
             Family::Generic(generic) => {
                 self.pending_generic.clear();
@@ -264,7 +321,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
             Family::Named(name) => {
                 let Some(ids) = self.fonts.families.get(name) else {
                     if let Some(id) = self.fonts.system.named(name)
-                        && let Some(font) = self.installed(id)
+                        && let Some(font) = self.installed(id, instances)
                     {
                         self.candidates.push(Candidate::Loaded(font));
                     }
@@ -292,7 +349,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
                         self.candidates.push(Candidate::Deferred(rule));
                         continue;
                     };
-                    if let Some(resource) = self.instances.open(data) {
+                    if let Some(resource) = instances.open(data) {
                         self.candidates.push(Candidate::Loaded(Selection {
                             source: SourceId::Rule(id),
                             face: Some(&rule.face),
@@ -310,27 +367,30 @@ impl<'a, 'cache> Query<'a, 'cache> {
         }
     }
 
-    fn candidate(&mut self, index: usize) -> Option<&Candidate<'a>> {
+    fn candidate(&mut self, index: usize, instances: &mut InstanceCache) -> Option<&Candidate<'a>> {
         while self.candidates.len() <= index {
             if let Some(&id) = self.pending_generic.get(self.next_generic) {
                 self.next_generic += 1;
-                if let Some(font) = self.installed(id) {
+                if let Some(font) = self.installed(id, instances) {
                     self.candidates.push(Candidate::Generic(font));
                 }
                 continue;
             }
             let family = self.families.get(self.next_family)?;
             self.next_family += 1;
-            self.expand(family);
+            self.expand(family, instances);
         }
         Some(&self.candidates[index])
     }
 
     /// CSS first available font checks space against unicode-range, not cmap.
-    pub(crate) fn first_available(&mut self) -> Option<Selection<'a>> {
+    pub(crate) fn first_available(
+        &mut self,
+        instances: &mut InstanceCache,
+    ) -> Option<Selection<'a>> {
         let mut requested = false;
         for i in 0.. {
-            match self.candidate(i) {
+            match self.candidate(i, instances) {
                 None => break,
                 Some(Candidate::Loaded(font) | Candidate::Generic(font)) if font.includes(' ') => {
                     return Some(font.clone());
@@ -344,19 +404,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
         }
         // Fall back to the platform default cascade when no family in `font-family`
         // provided an available face covering U+0020.
-        self.fallback
-            .get(
-                0,
-                self.fonts,
-                self.request,
-                &mut self.face_scratch,
-                self.instances,
-                |out| {
-                    self.fonts
-                        .system
-                        .fallback(Script::from_bytes(*b"Latn"), self.language, out)
-                },
-            )
+        self.fallback(0, Script::from_bytes(*b"Latn"), instances)
             .cloned()
     }
 
@@ -364,8 +412,9 @@ impl<'a, 'cache> Query<'a, 'cache> {
         &mut self,
         cluster: &mut CharCluster,
         script: Script,
+        instances: &mut InstanceCache,
     ) -> Option<&Selection<'a>> {
-        match self.pick(cluster, script)? {
+        match self.pick(cluster, script, instances)? {
             Pick::Candidate(i) => match &self.candidates[i] {
                 Candidate::Loaded(font) | Candidate::Generic(font) => Some(font),
                 Candidate::Deferred(_) => unreachable!("only loaded fonts can be selected"),
@@ -376,7 +425,12 @@ impl<'a, 'cache> Query<'a, 'cache> {
         }
     }
 
-    fn pick(&mut self, cluster: &mut CharCluster, script: Script) -> Option<Pick> {
+    fn pick(
+        &mut self,
+        cluster: &mut CharCluster,
+        script: Script,
+        instances: &mut InstanceCache,
+    ) -> Option<Pick> {
         let private = cluster.chars().iter().any(|c| {
             matches!(c.ch as u32,
             0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
@@ -405,7 +459,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
             value.is_complete()
         };
         for i in 0.. {
-            match self.candidate(i) {
+            match self.candidate(i, instances) {
                 None => break,
                 Some(Candidate::Generic(_)) if private => continue,
                 Some(Candidate::Loaded(font) | Candidate::Generic(font)) => {
@@ -439,7 +493,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
                     self.fonts,
                     self.request,
                     &mut self.face_scratch,
-                    self.instances,
+                    instances,
                     |out| self.fonts.system.generic(GenericFamily::Emoji, out),
                 ) else {
                     break;
@@ -450,14 +504,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
             }
         }
         for i in 0.. {
-            let Some(font) = self.fallback.get(
-                i,
-                self.fonts,
-                self.request,
-                &mut self.face_scratch,
-                self.instances,
-                |out| self.fonts.system.fallback(script, self.language, out),
-            ) else {
+            let Some(font) = self.fallback(i, script, instances) else {
                 break;
             };
             if consider(Pick::Fallback(i), font, cluster) {
@@ -466,7 +513,7 @@ impl<'a, 'cache> Query<'a, 'cache> {
         }
         let chars: SmallVec<[char; 8]> = cluster.chars().iter().map(|c| c.ch).collect();
         if let Some(id) = self.fonts.system.fallback_for_text(&chars, self.language)
-            && let Some(font) = self.installed(id)
+            && let Some(font) = self.installed(id, instances)
         {
             consider(Pick::Text, &font, cluster);
             self.text_fallback = Some(font);
