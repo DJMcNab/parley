@@ -10,6 +10,7 @@ use alloc::{vec, vec::Vec};
 use parley_engine::{Analysis, Analyzer, InlineObject, LineBreakConfig, RangedFeature, Shaper};
 
 use super::FontContext;
+use super::font::InstanceCache;
 use super::builder::{BuilderOptions, RangedBuilder, StyleRunBuilder};
 use super::resolve::tree::TreeStyleBuilder;
 use super::resolve::{RangedStyleBuilder, ResolveContext, ResolvedStyle, StyleRun};
@@ -44,6 +45,7 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     pub(crate) char_style_indices: Vec<u16>,
     pub(crate) features_scratch: Vec<RangedFeature>,
     pub(crate) scx: Shaper,
+    pub(crate) instances: InstanceCache,
 }
 
 impl<B: Brush> LayoutContext<B> {
@@ -65,17 +67,8 @@ impl<B: Brush> LayoutContext<B> {
             char_style_indices: vec![],
             features_scratch: Vec::new(),
             scx: Shaper::default(),
+            instances: InstanceCache::default(),
         }
-    }
-
-    fn resolve_style_set(
-        &mut self,
-        font_ctx: &mut FontContext,
-        scale: f32,
-        raw_style: &TextStyle<'_, '_, B>,
-    ) -> ResolvedStyle<B> {
-        self.rcx
-            .resolve_entire_style_set(font_ctx, raw_style, scale)
     }
 
     /// Create a ranged style layout builder.
@@ -99,18 +92,18 @@ impl<B: Brush> LayoutContext<B> {
     /// you need to first ensure the coordinates are in physical pixel space.
     pub fn ranged_builder<'a>(
         &'a mut self,
-        fcx: &'a mut FontContext,
+        fcx: &'a FontContext,
         text: &'a str,
         scale: f32,
         quantize: bool,
     ) -> RangedBuilder<'a, B> {
         self.begin();
 
-        let resolved_root_style = self.resolve_style_set(fcx, scale, &TextStyle::default());
+        let resolved_root_style = self
+            .rcx
+            .resolve_entire_style_set(&TextStyle::default(), scale);
         self.ranged_style_builder
             .begin(resolved_root_style, text.len());
-
-        fcx.source_cache.prune(128, false);
 
         RangedBuilder {
             options: BuilderOptions::new(scale, quantize),
@@ -130,13 +123,11 @@ impl<B: Brush> LayoutContext<B> {
     ///   being produced.
     pub fn style_run_builder<'a>(
         &'a mut self,
-        fcx: &'a mut FontContext,
+        fcx: &'a FontContext,
         scale: f32,
         quantize: bool,
     ) -> StyleRunBuilder<'a, B> {
         self.begin();
-
-        fcx.source_cache.prune(128, false);
 
         StyleRunBuilder {
             options: BuilderOptions::new(scale, quantize),
@@ -167,17 +158,15 @@ impl<B: Brush> LayoutContext<B> {
     /// you need to first ensure the coordinates are in physical pixel space.
     pub fn tree_builder<'a>(
         &'a mut self,
-        fcx: &'a mut FontContext,
+        fcx: &'a FontContext,
         scale: f32,
         quantize: bool,
         root_style: &TextStyle<'_, '_, B>,
     ) -> TreeBuilder<'a, B> {
         self.begin();
 
-        let resolved_root_style = self.resolve_style_set(fcx, scale, root_style);
+        let resolved_root_style = self.rcx.resolve_entire_style_set(root_style, scale);
         self.tree_style_builder.begin(resolved_root_style);
-
-        fcx.source_cache.prune(128, false);
 
         TreeBuilder {
             options: BuilderOptions::new(scale, quantize),

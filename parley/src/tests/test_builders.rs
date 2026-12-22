@@ -5,7 +5,7 @@
 
 use std::{vec, vec::Vec};
 
-use fontique::{FontStyle, FontWeight, FontWidth};
+use parlance::{FontStyle, FontWeight, FontWidth};
 use peniko::color::palette;
 
 use super::utils::{

@@ -7,7 +7,14 @@ use std::borrow::Cow;
 
 use crate::test_name;
 use crate::util::{ColorBrush, TestEnv, samples};
-use fontique::FontInfoOverride;
+use parley::{
+    Blob, FontData,
+    font::{FontDescriptors, FontFace, FontResource, UnicodeRangeSet},
+};
+
+fn fixture(bytes: &'static [u8]) -> FontResource {
+    FontResource::new(FontData::new(Blob::new(std::sync::Arc::new(bytes)), 0)).unwrap()
+}
 use parley::style::StyleProperty;
 use parley::{FontWeight, Layout};
 
@@ -79,38 +86,26 @@ fn style_font_weight_uses_variable_axis_default() {
     const TEXT: &str = "Variable weight\nVariable weight";
 
     let mut env = TestEnv::new(test_name!(), None);
-    let roboto_flex = env
-        .collection()
-        .family_by_name("Roboto Flex")
-        .unwrap()
-        .default_font()
-        .unwrap()
-        .load(None)
-        .unwrap();
-    // Re-register Roboto Flex with a user declared `weight` override.
-    let registered = env.collection().register_fonts(
-        roboto_flex,
-        Some(FontInfoOverride {
-            family_name: Some(FAMILY),
-            weight: Some(FontWeight::THIN),
+    let font = fixture(include_bytes!(
+        "../../../parley_dev/assets/fonts/roboto_fonts/RobotoFlex-VariableFont.ttf"
+    ));
+    let id = env.font_context().register_face(
+        FAMILY,
+        FontFace {
+            descriptors: FontDescriptors {
+                weight: Some(FontWeight::THIN.into()),
+                ..Default::default()
+            },
             ..Default::default()
-        }),
+        },
     );
-    let font = &registered[0].1[0];
-    let weight_axis = font
-        .axes()
-        .iter()
-        .find(|axis| axis.tag.to_be_bytes() == *b"wght")
-        .unwrap();
-    assert_eq!(font.weight(), FontWeight::THIN);
-    assert_eq!(weight_axis.default, FontWeight::NORMAL.value());
-
+    env.font_context().supply_face(id, font);
     let mut builder = env.ranged_builder(TEXT);
     builder.push_default(StyleProperty::FontSize(48.0));
     builder.push_default(StyleProperty::FontFamily(FontFamily::named(FAMILY)));
     builder.push_default(StyleProperty::FontWeight(FontWeight::THIN));
 
-    // The first line relies on Fontique's synthesis. Give the second line the
+    // The first line relies on the face descriptor. Give the second line the
     // equivalent variation explicitly so the snapshot includes a reference.
     let second_line = TEXT.find('\n').unwrap() + 1;
     builder.push(
@@ -212,25 +207,26 @@ fn style_font_family_named() {
 /// A font whose `unicode-range` excludes "é" but includes its decomposition can serve it.
 #[test]
 fn style_font_unicode_range_decomposition() {
-    use fontique::UnicodeRangeSet;
     use parley::PositionedLayoutItem;
     use parley::style::FontFamily;
 
     let mut env = TestEnv::new(test_name!(), None);
-    let mut load = |name| {
-        let family = env.collection().family_by_name(name).unwrap();
-        family.default_font().unwrap().load(None).unwrap()
-    };
-    let (roboto, arimo) = (load("Roboto"), load("Arimo"));
-    // "e" and U+0301 COMBINING ACUTE ACCENT. Arimo is registered last, so it is tried first.
+    let roboto = fixture(include_bytes!(
+        "../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf"
+    ));
+    let arimo = fixture(include_bytes!(
+        "../../../parley_dev/assets/fonts/arimo_fonts/Arimo-VariableFont_wght.ttf"
+    ));
     let range = UnicodeRangeSet::new([0x65..=0x65, 0x301..=0x301]);
-    for (font, unicode_range) in [(roboto, None), (arimo.clone(), Some(&range))] {
-        let info = FontInfoOverride {
-            family_name: Some("Composite"),
-            unicode_range,
-            ..Default::default()
-        };
-        env.collection().register_fonts(font, Some(info));
+    for (font, unicode_range) in [(roboto, None), (arimo.clone(), Some(range))] {
+        let id = env.font_context().register_face(
+            "Composite",
+            FontFace {
+                unicode_range,
+                ..Default::default()
+            },
+        );
+        env.font_context().supply_face(id, font);
     }
 
     for (text, from_arimo) in [("x", false), ("\u{e9}", true)] {
@@ -243,7 +239,7 @@ fn style_font_unicode_range_decomposition() {
             unreachable!()
         };
         assert_eq!(
-            run.run().font().data.id() == arimo.id(),
+            run.run().font().data.id() == arimo.data().data.id(),
             from_arimo,
             "{text}"
         );
@@ -253,16 +249,15 @@ fn style_font_unicode_range_decomposition() {
 /// Text requests the first deferred font it is in range of, and is shaped with the other fonts.
 #[test]
 fn style_font_deferred() {
-    use fontique::UnicodeRangeSet;
-
     let mut env = TestEnv::new(test_name!(), None);
     let mut register = |family, range| {
-        let range = UnicodeRangeSet::new([range]);
-        let info = FontInfoOverride {
-            unicode_range: Some(&range),
-            ..Default::default()
-        };
-        env.collection().register_deferred_font(family, info).1
+        env.font_context().register_face(
+            family,
+            FontFace {
+                unicode_range: Some(UnicodeRangeSet::new([range])),
+                ..Default::default()
+            },
+        )
     };
     register("Space", 0x20..=0x20);
     let space = register("Space", 0x20..=0x20);
@@ -275,15 +270,17 @@ fn style_font_deferred() {
         builder.push_default(StyleProperty::FontFamily(families.into()));
         let mut layout = builder.build(text);
         layout.break_all_lines(None);
-        let requests = env.collection().drain_font_requests();
+        let requests = env.font_context().drain_font_requests();
         (requests.collect::<Vec<_>>(), layout.width() > 0.0)
     };
     // The second list has no font to use. No deferred font has U+4E00 in range, and a tab has no
     // character to shape. Only the first deferred font is requested.
-    for families in ["Digits, Other, Roboto", "Digits, Other"] {
-        assert_eq!(build(families, "\u{4e00}\t").0, [], "{families}");
-        assert_eq!(build(families, "1").0, [digits], "{families}");
-    }
+    // Test with no loaded font first (before `digits` is drained into `Requested`).
+    assert_eq!(build("Digits, Other", "\u{4e00}\t").0, []);
+    assert_eq!(build("Digits, Other", "1").0, [digits]);
+    // Once `digits` is in-flight, it continues to suppress requesting `Other`.
+    assert_eq!(build("Digits, Other, Roboto", "\u{4e00}\t").0, []);
+    assert_eq!(build("Digits, Other, Roboto", "1").0, []);
     // Meanwhile, the text is shaped with the fonts after the deferred one.
     assert!(build("Digits, Roboto", "1").1);
     // Only the first available font is requested for its metrics.

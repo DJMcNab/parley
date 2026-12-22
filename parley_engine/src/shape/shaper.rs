@@ -6,13 +6,13 @@
 use alloc::vec::Vec;
 use core::range::Range;
 use harfrust::ShapeOptions as HarfShapeOptions;
-use linebender_resource_handle::{Blob, FontData};
-use parlance::{FontFeature, FontVariation, Language};
+use parlance::{FontFeature, Language};
+use read_fonts::model::Font;
 
 use crate::{
-    Analysis, CharInfo, FontMetrics, ShapedText,
+    Analysis, CharInfo, ShapedText,
     itemize::{Segment, TextRange},
-    lru_cache::{LruCache, LruStore},
+    lru_cache::LruStore,
     shape::{CharCluster, cache},
 };
 
@@ -51,12 +51,15 @@ impl RangedFeature {
     }
 }
 
-/// Shaping options for one font run, returned by [`FontSelector::shape_options`].
+/// Shaping options for one font run, returned by [`FontSelector::select_font`].
 ///
 /// Put a shaping boundary wherever these options change independently of segment or font
 /// boundaries, see [`Shaper::shape_text`].
-#[derive(Debug)]
 pub struct ShapeOptions<'a> {
+    /// The selected font (already at the desired variation location) for this prefix.
+    pub font: &'a Font,
+    /// Caller-defined metadata copied onto the resulting [`ShapedRun`][crate::ShapedRun].
+    pub user_data: u32,
     /// The font size to shape the run with.
     ///
     /// This is a number of device/physical points, i.e. the logical font size
@@ -73,62 +76,24 @@ pub struct ShapeOptions<'a> {
     /// If there are overlapping font features with duplicate [tags][`FontFeature::tag`], later
     /// values override earlier values.
     pub features: &'a [RangedFeature],
-    /// The font variations to shape the run with.
-    pub variations: &'a [FontVariation],
 }
 
-/// The font instance to shape a segment with.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FontInstance {
-    /// The font.
-    pub font: FontData,
-    /// Font synthesis suggestions.
-    // TODO: Synthesis carries more than we need: shaping only uses its variation settings. We can
-    // likely change this to opaque user data.
-    pub synthesis: parlance::Synthesis,
-}
-
-impl FontInstance {
-    /// Borrow this font instance.
-    #[inline]
-    pub fn as_ref(&self) -> FontInstanceRef<'_> {
-        FontInstanceRef {
-            data: &self.font.data,
-            index: self.font.index,
-            synthesis: &self.synthesis,
-        }
-    }
-}
-
-/// A borrowed [`FontInstance`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FontInstanceRef<'a> {
-    /// Blob containing the content of the font file.
-    pub data: &'a Blob<u8>,
-    /// Index of the font in a collection, or 0 for a single font.
-    pub index: u32,
-    /// Font synthesis suggestions.
-    pub synthesis: &'a parlance::Synthesis,
-}
-
-impl From<FontInstanceRef<'_>> for FontInstance {
-    #[inline]
-    fn from(font: FontInstanceRef<'_>) -> Self {
-        Self {
-            font: FontData {
-                data: font.data.clone(),
-                index: font.index,
-            },
-            synthesis: *font.synthesis,
-        }
+impl core::fmt::Debug for ShapeOptions<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShapeOptions")
+            .field("coords", &self.font.normalized_coords())
+            .field("user_data", &self.user_data)
+            .field("font_size", &self.font_size)
+            .field("point_size", &self.point_size)
+            .field("language", &self.language)
+            .field("features", &self.features)
+            .finish_non_exhaustive()
     }
 }
 
 /// Reusable scratch to shape text using [`Self::shape_text`].
 pub struct Shaper {
-    shape_data_cache: LruCache<cache::ShapeDataKey, harfrust::Font>,
-    shape_instance_cache: LruCache<cache::ShapeInstanceId, harfrust::Font>,
-    shape_plan_cache: LruStore<(cache::ShapeDataKey, harfrust::ShapePlan)>,
+    shape_plan_cache: LruStore<(Font, harfrust::ShapePlan)>,
     buffer: harfrust::Buffer,
     features: Vec<harfrust::Feature>,
     char_cluster: CharCluster,
@@ -138,8 +103,6 @@ impl Default for Shaper {
     fn default() -> Self {
         const MAX_ENTRIES: usize = 16;
         Self {
-            shape_data_cache: LruCache::new(MAX_ENTRIES),
-            shape_instance_cache: LruCache::new(MAX_ENTRIES),
             shape_plan_cache: LruStore::new(MAX_ENTRIES),
             buffer: harfrust::Buffer::new(),
             features: Vec::new(),
@@ -155,41 +118,6 @@ impl core::fmt::Debug for Shaper {
 }
 
 impl Shaper {
-    /// Returns the metrics for `font` at `font_size`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `font` is malformed.
-    pub fn font_metrics(
-        &mut self,
-        font: FontInstanceRef<'_>,
-        font_size: f32,
-        variations: &[FontVariation],
-    ) -> FontMetrics {
-        // Make sure to sync with `shape_segment`
-        let base_font = self.shape_data_cache.entry(
-            cache::ShapeDataKey::new(font.data.id(), font.index),
-            || {
-                let (data, _) = font.data.clone().into_raw_parts();
-                harfrust::Font::new(data, font.index).unwrap()
-            },
-        );
-        let instance = self.shape_instance_cache.entry(
-            cache::ShapeInstanceKey::new(
-                font.data.id(),
-                font.index,
-                font.synthesis,
-                Some(variations),
-            ),
-            || {
-                base_font
-                    .instance_builder()
-                    .variations(variations_iter(font.synthesis, variations))
-                    .build()
-            },
-        );
-        FontMetrics::from_harfrust_font(instance, font_size)
-    }
 
     /// Shape text into glyphs, overwriting `shaped_text`.
     ///
@@ -204,7 +132,7 @@ impl Shaper {
     ///
     /// Each segment is then further split into 'font runs', which are maximal slices of the segment
     /// with a given font, resolved using [`FontSelector::select_font`].
-    /// These font runs are shaped with the [`FontSelector::shape_options`], each producing one
+    /// Each selected prefix is shaped with its returned options, producing one
     /// [`ShapedRun`][crate::ShapedRun].
     ///
     /// `char_style_indices` holds per-character style indices; these are copied onto
@@ -288,22 +216,22 @@ fn shape_segment<S: FontSelector>(
     char_style_indices: &[u16],
     shaped_text: &mut ShapedText,
 ) -> Result<(), ()> {
-    select_font.begin_segment(segment);
-
     let text_range = segment.range.byte_range;
     let char_range = segment.range.char_range;
 
-    let segment_text = &text[text_range];
-
-    // Only process current segment
-    let segment_char_info = &char_info[char_range];
-    let segment_char_style_indices = &char_style_indices[char_range];
-
-    if segment_text.is_empty() {
-        return Ok(()); // No clusters
-    }
-
-    let char_cluster = &mut scx.char_cluster;
+    let mut cursor = ClusterCursor {
+        text,
+        char_info,
+        char_style_indices,
+        cluster: &mut scx.char_cluster,
+        run: TextRange {
+            byte_range: (text_range.start..text_range.start).into(),
+            char_range: (char_range.start..char_range.start).into(),
+        },
+        end: char_range.end,
+        next_byte: text_range.start,
+        next_char: char_range.start,
+    };
 
     // Shaping inputs that are constant over the segment.
     let direction = if segment.bidi_level.is_rtl() {
@@ -313,35 +241,21 @@ fn shape_segment<S: FontSelector>(
     };
     let hb_script = script_to_harfrust(segment.script);
 
-    // Shape a run of the segment with a single font, appending it to `shaped_text`.
-    let mut shape_run = |select_font: &mut S, font: &FontInstance, range: TextRange| {
-        let options = select_font.shape_options(segment, range, font.as_ref());
+    while cursor.run.char_range.end < cursor.end {
+        cursor.run.byte_range.start = cursor.run.byte_range.end;
+        cursor.run.char_range.start = cursor.run.char_range.end;
+        let options = select_font.select_font(segment, &mut cursor).ok_or(())?;
+        let range = cursor.consumed();
+        assert!(
+            !range.char_range.is_empty(),
+            "font selector must consume a non-empty prefix"
+        );
+        let instance = options.font;
         let language = language_to_harfrust(options.language.as_ref());
         let run_len = (range.char_range.end - range.char_range.start) as u32;
         scx.features.clear();
         scx.features
             .extend(options.features.iter().map(|f| f.to_harfrust(run_len)));
-        let face = cache::ShapeDataKey::new(font.font.data.id(), font.font.index);
-        // Create harfrust font instance
-        let base_font = scx.shape_data_cache.entry(face, || {
-            let (data, _) = font.font.data.clone().into_raw_parts();
-            // TODO: How do we want to handle errors like this?
-            harfrust::Font::new(data, font.font.index).unwrap()
-        });
-        let instance = scx.shape_instance_cache.entry(
-            cache::ShapeInstanceKey::new(
-                font.font.data.id(),
-                font.font.index,
-                &font.synthesis,
-                Some(options.variations),
-            ),
-            || {
-                base_font
-                    .instance_builder()
-                    .variations(variations_iter(&font.synthesis, options.variations))
-                    .build()
-            },
-        );
 
         let plan_key = harfrust::ShapePlanKey::new(instance, Some(hb_script), direction)
             .language(language.as_ref())
@@ -349,7 +263,9 @@ fn shape_segment<S: FontSelector>(
         let (_, shaper_plan) = scx
             .shape_plan_cache
             // ShapePlanKey does not check that the right face is used.
-            .entry(|(cached_face, plan)| face == *cached_face && plan_key.matches(plan))
+            .entry(|(cached_face, plan)| {
+                cache::same_face(instance, cached_face) && plan_key.matches(plan)
+            })
             .or_insert_with(|| {
                 let plan = harfrust::ShapePlan::new(
                     instance,
@@ -358,7 +274,7 @@ fn shape_segment<S: FontSelector>(
                     language.as_ref(),
                     &scx.features,
                 );
-                (face, plan)
+                (instance.clone(), plan)
             });
 
         // Prepare harfrust buffer
@@ -408,94 +324,11 @@ fn shape_segment<S: FontSelector>(
             &options,
             char_info,
             char_style_indices,
-            font,
             buffer,
-            instance,
             &scx.features,
         );
-    };
-
-    // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
-    // returns the same font, or a single inline object.
-    let mut run: Option<(FontInstance, TextRange)> = None;
-    let mut run_is_inline_object = false;
-
-    // The segment's characters with their analysis data and style indices.
-    let mut chars = segment_text
-        .chars()
-        .zip(segment_char_info)
-        .zip(segment_char_style_indices)
-        .map(|((ch, &info), &style_index)| (ch, info, style_index));
-
-    // The lengths of the segment's graphemes in characters.
-    let grapheme_lengths = segment_char_info
-        .chunk_by(|_, info| !info.is_grapheme_start())
-        .map(<[_]>::len);
-
-    // The end of the previous grapheme.
-    let mut byte_end = text_range.start;
-    let mut char_end = char_range.start;
-
-    for grapheme_length in grapheme_lengths {
-        let (byte_start, char_start) = (byte_end, char_end);
-        char_cluster.fill(chars.by_ref().take(grapheme_length), &mut byte_end);
-        char_end += grapheme_length;
-        let grapheme = TextRange {
-            byte_range: (byte_start..byte_end).into(),
-            char_range: (char_start..char_end).into(),
-        };
-
-        // An object is shaped as a run of its own, to ensure it becomes its own shaped cluster. It
-        // doesn't need a font of its own, so it takes the current run's.
-        let is_inline_object = char_info[char_start].is_inline_object();
-        if is_inline_object && let Some((run_font, run_range)) = run.take() {
-            shape_run(select_font, &run_font, run_range);
-            run = Some((run_font, grapheme));
-            run_is_inline_object = true;
-            continue;
-        }
-
-        let font = select_font.select_font(segment, char_cluster).ok_or(())?;
-
-        if let Some((run_font, run_range)) = &mut run
-            && run_font.as_ref() == font
-            && !run_is_inline_object
-        {
-            run_range.byte_range.end = byte_end;
-            run_range.char_range.end = char_end;
-        } else {
-            // Release the borrow on `select_font` before calling `shape_run`.
-            let font = FontInstance::from(font);
-            if let Some((run_font, run_range)) = run.take() {
-                // The font changed: shape the previous run.
-                shape_run(select_font, &run_font, run_range);
-            }
-            run = Some((font, grapheme));
-            run_is_inline_object = is_inline_object;
-        }
     }
-    if let Some((run_font, run_range)) = run {
-        shape_run(select_font, &run_font, run_range);
-    }
-
     Ok(())
-}
-
-#[inline]
-fn variations_iter<'a>(
-    synthesis: &'a parlance::Synthesis,
-    item: &'a [FontVariation],
-) -> impl Iterator<Item = harfrust::font::Variation> + 'a {
-    synthesis
-        .variation_settings()
-        .map(|(tag, value)| harfrust::font::Variation {
-            tag: harfrust::Tag::new(&tag.to_bytes()),
-            value,
-        })
-        .chain(item.iter().map(|variation| harfrust::font::Variation {
-            tag: harfrust::Tag::new(&variation.tag.to_bytes()),
-            value: variation.value,
-        }))
 }
 
 pub(crate) fn language_to_harfrust(language: Option<&Language>) -> Option<harfrust::Language> {
@@ -507,59 +340,73 @@ pub(crate) fn script_to_harfrust(script: parlance::Script) -> harfrust::Script {
         .unwrap_or(harfrust::Script::UNKNOWN)
 }
 
-/// Callbacks for [`Shaper::shape_text`].
-///
-/// For each segment:
-/// - Shaping calls [`Self::begin_segment`],
-/// - then [`Self::select_font`] is called to determine font run boundaries (maximal
-///   spans with the same font).
-/// - For each font run in the segment, [`Self::shape_options`] is used to get the options
-///   for that run.
-///
-/// Note that there is no ordering guarantee between calls to `select_font` and `shape_options`.
-// TODO: If/when we need greater guarantees about ordering between `shape_options` and `select_font`,
-// we'll probably add an identifier you can associate between calls.
-// TODO: this trait does more than select fonts, and should be renamed.
-pub trait FontSelector {
-    /// Called when a new segment starts.
-    ///
-    /// This can be useful to inspect, e.g., the segment's script.
-    fn begin_segment(&mut self, segment: &Segment) {
-        let _ = segment;
+/// A segment prefix under consideration. Lookahead stays available to the next
+/// selection, even when the current run ends before the peeked cluster.
+#[derive(Debug)]
+pub struct ClusterCursor<'a> {
+    text: &'a str,
+    char_info: &'a [CharInfo],
+    char_style_indices: &'a [u16],
+    cluster: &'a mut CharCluster,
+    run: TextRange,
+    end: usize,
+    next_byte: usize,
+    next_char: usize,
+}
+
+impl ClusterCursor<'_> {
+    /// Peek at the next cluster. Inline objects must form their own runs.
+    pub fn peek(&mut self) -> Option<&mut CharCluster> {
+        let start = self.run.char_range.end;
+        if start == self.end
+            || (start != self.run.char_range.start
+                && (self.char_info[start].is_inline_object()
+                    || self.char_info[start - 1].is_inline_object()))
+        {
+            return None;
+        }
+        if start == self.next_char {
+            self.next_char += 1;
+            while self.next_char < self.end && !self.char_info[self.next_char].is_grapheme_start() {
+                self.next_char += 1;
+            }
+            let chars = self.text[self.next_byte..]
+                .chars()
+                .zip(start..self.next_char)
+                .map(|(ch, i)| (ch, self.char_info[i], self.char_style_indices[i]));
+            self.cluster.fill(chars, &mut self.next_byte);
+        }
+        Some(self.cluster)
     }
 
-    /// Called once per character cluster within the current segment.
-    ///
-    /// A character cluster will usually be a grapheme, though if text direction or script changes
-    /// mid-grapheme, it will be split over segments.
-    ///
-    /// Shaping is aborted if this returns `None`; [`ShapedText`] then contains a partial result.
+    /// Consume a cluster, returning false at a mandatory boundary.
+    pub fn advance(&mut self) -> bool {
+        if self.peek().is_none() {
+            return false;
+        }
+        self.run.char_range.end = self.next_char;
+        self.run.byte_range.end = self.next_byte;
+        true
+    }
+
+    /// The complete prefix consumed by this call to the selector.
+    pub fn consumed(&self) -> TextRange {
+        self.run
+    }
+}
+
+/// Resolve each successive font run for [`Shaper::shape_text`].
+pub trait FontSelector {
+    /// Consume a nonempty prefix of the remaining clusters and return its options.
+    /// Return `None` to abort shaping, leaving a contiguous partial result.
+    /// Feature ranges are relative to the consumed prefix.
     ///
     /// # Panics
-    ///
-    /// [`Shaper::shape_text`] panics if this returns a malformed font.
-    // TODO: Is this partial result meaningful? Should we e.g. clear the ShapedText in that case?
+    /// The shaper panics if options are returned without consuming any clusters,
+    /// or if a feature range is empty or outside the prefix.
     fn select_font(
         &mut self,
         segment: &Segment,
-        cluster: &mut CharCluster,
-    ) -> Option<FontInstanceRef<'_>>;
-
-    /// Get the options to shape the given font run with.
-    ///
-    /// The run is within `segment`, and will be shaped with `font`.
-    ///
-    /// # Panics
-    ///
-    /// [`Shaper::shape_text`] panics if any feature in [`ShapeOptions::features`] has an empty or
-    /// out-of-bounds [`RangedFeature::range`] (`end > run.char_range.end - run.char_range.start`).
-    // TODO: we probably should allow users to pass in some data (like we allow passing
-    // style_indices elsewhere), which we copy onto `ShapedRun`. That allows users to easily
-    // correlate `ShapedRun`s with some data they themselves hold.
-    fn shape_options(
-        &mut self,
-        segment: &Segment,
-        run: TextRange,
-        font: FontInstanceRef<'_>,
-    ) -> ShapeOptions<'_>;
+        clusters: &mut ClusterCursor<'_>,
+    ) -> Option<ShapeOptions<'_>>;
 }

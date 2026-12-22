@@ -62,24 +62,25 @@ impl FontSelector for Selector {
     fn select_font(
         &mut self,
         _segment: &Segment,
-        cluster: &mut CharCluster,
-    ) -> Option<FontInstanceRef<'_>> {
-        select_font_for(cluster)
-    }
-
-    fn shape_options(
-        &mut self,
-        _segment: &Segment,
-        _run: TextRange,
-        _font: FontInstanceRef<'_>,
-    ) -> ShapeOptions<'_> {
-        ShapeOptions {
+        clusters: &mut parley_engine::ClusterCursor<'_>,
+    ) -> Option<ShapeOptions<'_>> {
+        let font = select_font_for(clusters.peek()?)?;
+        clusters.advance();
+        // Shape adjacent clusters together while they select the same font.
+        while let Some(cluster) = clusters.peek() {
+            if select_font_for(cluster).is_none_or(|next| !core::ptr::eq(next, font)) {
+                break;
+            }
+            clusters.advance();
+        }
+        Some(ShapeOptions {
+            font,
+            user_data: 0,
             font_size: 16.0,
             point_size: 16.0,
             language: None,
             features: &[],
-            variations: &[],
-        }
+        })
     }
 }
 

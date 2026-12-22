@@ -20,7 +20,6 @@ parley_dev = { workspace = true }
 parley_linebreaking_cases = { workspace = true }
 peniko = { workspace = true, features = ["std"] }
 vello_cpu = { workspace = true, features = ["std", "png", "text"] }
-fontique = { workspace = true, features = ["std"] }
 taffy = { version = "0.10", default-features = false, features = ["std", "float_layout"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

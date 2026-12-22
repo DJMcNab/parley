@@ -583,10 +583,13 @@ mod tests {
 
     fn create_layout(alignment: Alignment) -> Layout<Brush> {
         let mut layout_ctx = LayoutContext::new();
-        // TODO: Use a test font
         let mut font_ctx = FontContext::new();
+        let data =
+            include_bytes!("../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+        font_ctx.register_fonts(crate::Blob::new(alloc::sync::Arc::new(&data[..])));
         let text = "Parley exists";
-        let mut builder = layout_ctx.ranged_builder(&mut font_ctx, text, 1.0, true);
+        let mut builder = layout_ctx.ranged_builder(&font_ctx, text, 1.0, true);
+        builder.push_default(crate::FontFamily::named("Roboto"));
         builder.push_default(StyleProperty::FontSize(10.));
         let mut layout = builder.build(text);
         layout.set_alignment(alignment, AlignmentOptions::default());

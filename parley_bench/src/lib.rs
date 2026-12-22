@@ -12,13 +12,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use parley::{
-    FontContext, FontFamilyName, LayoutContext,
-    fontique::{Blob, Collection, CollectionOptions, SourceCache},
-};
+use parley::{Blob, FontContext, FontFamilyName, LayoutContext};
 
 pub mod benches;
-pub mod fontique_benches;
 pub mod query_benches;
 
 /// A color brush.
@@ -44,22 +40,9 @@ pub fn with_contexts<R>(
 }
 
 pub(crate) fn create_font_context() -> FontContext {
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: false,
-    });
+    let mut collection = FontContext::new();
     load_fonts(&mut collection, parley_dev::font_dirs()).unwrap();
-    for font in FONT_FAMILY_LIST {
-        if let FontFamilyName::Named(font_name) = font {
-            collection
-                .family_id(font_name)
-                .unwrap_or_else(|| panic!("{font_name} font not found"));
-        }
-    }
-    FontContext {
-        collection,
-        source_cache: SourceCache::default(),
-    }
+    collection
 }
 
 pub(crate) const FONT_FAMILY_LIST: &[FontFamilyName<'_>] = &[
@@ -68,7 +51,7 @@ pub(crate) const FONT_FAMILY_LIST: &[FontFamilyName<'_>] = &[
 ];
 
 pub(crate) fn load_fonts(
-    collection: &mut Collection,
+    collection: &mut FontContext,
     font_dirs: impl Iterator<Item = PathBuf>,
 ) -> std::io::Result<()> {
     for dir in font_dirs {
@@ -87,7 +70,7 @@ pub(crate) fn load_fonts(
                 continue;
             }
             let font_data = std::fs::read(&path)?;
-            collection.register_fonts(Blob::new(Arc::new(font_data)), None);
+            collection.register_fonts(Blob::new(Arc::new(font_data)));
         }
     }
     Ok(())

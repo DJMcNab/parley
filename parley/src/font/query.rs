@@ -1,0 +1,429 @@
+// Copyright 2026 the Parley Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! A lazy family cascade shared by first-available metrics and cluster selection.
+
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+use parlance::{
+    FontFeature, FontStyle, FontVariation, GenericFamily, Language, Script, Synthesis, Tag,
+};
+use parley_engine::shape::{CharCluster, Coverage};
+use smallvec::SmallVec;
+
+use super::{
+    FaceId, Family, FontContext, FontFace, FontResource, Rule, Source,
+    descriptors::*,
+    matching,
+    system::{SystemFace, SystemFaceId, SystemFamily},
+};
+use crate::{
+    resolve::{ResolveContext, ResolvedStyle},
+    style::Brush,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceId {
+    Rule(FaceId),
+    System(SystemFaceId),
+}
+
+#[derive(Clone)]
+pub(crate) struct Selection<'a> {
+    source: SourceId,
+    pub(crate) resource: FontResource,
+    face: Option<&'a FontFace>,
+    matched: MatchedAttributes,
+    request: QueryAttributes,
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn same_run(&self, other: &Self) -> bool {
+        // Preserve rule boundaries even if two rules refer to the same data.
+        // Only compare effective inputs on transitions between requests.
+        self.source == other.source
+            && (self.request == other.request
+                || (self.matched == other.matched && self.synthesis() == other.synthesis()))
+    }
+
+    fn includes(&self, ch: char) -> bool {
+        self.face.is_none_or(|face| face.includes(ch))
+    }
+
+    pub(crate) fn features(&self) -> &'a [FontFeature] {
+        self.face.map_or(&[], |f| f.features.as_slice())
+    }
+
+    pub(crate) fn synthesis(&self) -> Synthesis {
+        let mut s = Synthesis::default();
+        if self.matched.embolden {
+            s = s.with_embolden(true);
+        }
+        match self.matched.style {
+            MatchedStyle::SyntheticOblique(angle) => s.with_skew(angle as i8),
+            MatchedStyle::Normal if self.request.style == FontStyle::Italic => s.with_skew(14),
+            _ => s,
+        }
+    }
+
+    pub(crate) fn variations(
+        &self,
+        properties: &[FontVariation],
+        out: &mut SmallVec<[FontVariation; 4]>,
+    ) {
+        out.clear();
+        let vars = self.matched.variations;
+        if let Some(v) = vars.width {
+            out.push(FontVariation::new(Tag::new(b"wdth"), v));
+        }
+        if let Some(v) = vars.weight {
+            out.push(FontVariation::new(Tag::new(b"wght"), v));
+        }
+        match vars.style {
+            Some(StyleVariation::Slant(angle)) => {
+                out.push(FontVariation::new(Tag::new(b"slnt"), angle));
+            }
+            Some(StyleVariation::Italic(value)) => {
+                out.push(FontVariation::new(Tag::new(b"ital"), value));
+            }
+            None => {}
+        }
+        if let Some(face) = self.face {
+            out.extend_from_slice(&face.variations);
+        }
+        out.extend_from_slice(properties);
+    }
+}
+
+#[derive(Clone)]
+enum Candidate<'a> {
+    Loaded(Selection<'a>),
+    Generic(Selection<'a>),
+    Deferred(&'a Rule),
+}
+
+impl Candidate<'_> {
+    fn request(rule: &Rule) {
+        // No publication of other data: workers only set this bit. Draining
+        // requires exclusive access after the parallel layout pass.
+        if let Source::Unloaded(flag) = &rule.source {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lazily memoized sequence of system fallback families, opening at most one face per reached family.
+struct SystemCascade<'a> {
+    families: Option<Vec<SystemFamily>>,
+    resolved: SmallVec<[Selection<'a>; 2]>,
+    next_family: usize,
+}
+
+impl<'a> SystemCascade<'a> {
+    fn new() -> Self {
+        Self {
+            families: None,
+            resolved: SmallVec::new(),
+            next_family: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        index: usize,
+        fonts: &'a FontContext,
+        request: QueryAttributes,
+        face_scratch: &mut Vec<SystemFace>,
+        populate: impl FnOnce(&mut Vec<SystemFamily>),
+    ) -> Option<&Selection<'a>> {
+        let families = self.families.get_or_insert_with(|| {
+            let mut list = Vec::new();
+            populate(&mut list);
+            list
+        });
+        while self.resolved.len() <= index {
+            let &id = families.get(self.next_family)?;
+            self.next_family += 1;
+            if let Some(selection) = resolve_installed_family(fonts, request, id, face_scratch) {
+                self.resolved.push(selection);
+            }
+        }
+        Some(&self.resolved[index])
+    }
+}
+
+fn resolve_installed_family<'a>(
+    fonts: &'a FontContext,
+    request: QueryAttributes,
+    family: SystemFamily,
+    face_scratch: &mut Vec<SystemFace>,
+) -> Option<Selection<'a>> {
+    face_scratch.clear();
+    fonts.system.faces(family, face_scratch);
+    while !face_scratch.is_empty() {
+        let (best_idx, (_, matched)) = face_scratch
+            .iter()
+            .enumerate()
+            .map(|(i, face)| (i, matching::installed_key(face.descriptors, request)))
+            .min_by(|a, b| a.1.0.cmp(&b.1.0))?;
+        let face = face_scratch.swap_remove(best_idx);
+        if let Some(resource) = fonts.system.open(face.id) {
+            let matched =
+                matching::resolve_installed(matched, resource.model().axes(), request);
+            return Some(Selection {
+                source: SourceId::System(face.id),
+                resource,
+                matched,
+                request,
+                face: None,
+            });
+        }
+    }
+    None
+}
+
+pub(crate) struct Query<'a> {
+    fonts: &'a FontContext,
+    families: &'a [Family],
+    request: QueryAttributes,
+    language: Option<Language>,
+    // Memoize only the part of the cascade actually visited by this run.
+    candidates: SmallVec<[Candidate<'a>; 4]>,
+    next_family: usize,
+    pending_generic: Vec<SystemFamily>,
+    next_generic: usize,
+    // One query never spans a script or language change.
+    emoji: SystemCascade<'a>,
+    fallback: SystemCascade<'a>,
+    face_scratch: Vec<SystemFace>,
+}
+
+impl<'a> Query<'a> {
+    pub(crate) fn new<B: Brush>(
+        fonts: &'a FontContext,
+        rcx: &'a ResolveContext,
+        style: &ResolvedStyle<B>,
+    ) -> Self {
+        Self {
+            fonts,
+            families: rcx.stack(style.font_family).unwrap_or_default(),
+            request: QueryAttributes {
+                width: style.font_width,
+                style: style.font_style,
+                weight: style.font_weight,
+                ..Default::default()
+            },
+            language: style.locale,
+            candidates: SmallVec::new(),
+            next_family: 0,
+            pending_generic: Vec::new(),
+            next_generic: 0,
+            emoji: SystemCascade::new(),
+            fallback: SystemCascade::new(),
+            face_scratch: Vec::new(),
+        }
+    }
+
+    fn installed(&mut self, family: SystemFamily) -> Option<Selection<'a>> {
+        resolve_installed_family(self.fonts, self.request, family, &mut self.face_scratch)
+    }
+
+    fn expand(&mut self, family: &Family) {
+        match family {
+            Family::Generic(generic) => {
+                self.pending_generic.clear();
+                self.next_generic = 0;
+                self.fonts
+                    .system
+                    .generic(*generic, &mut self.pending_generic);
+            }
+            Family::Named(name) => {
+                let Some(ids) = self.fonts.families.get(name) else {
+                    if let Some(id) = self.fonts.system.named(name)
+                        && let Some(font) = self.installed(id)
+                    {
+                        self.candidates.push(Candidate::Loaded(font));
+                    }
+                    return;
+                };
+                // Failed declarations still shadow the installed family.
+                let rules = ids
+                    .iter()
+                    .rev()
+                    .map(|&id| (id, &self.fonts.rules[id.0]))
+                    .filter(|(_, r)| !matches!(r.source, Source::Failed));
+                let Some(winner_key) = rules
+                    .clone()
+                    .map(|(_, r)| matching::rule_key(r.face.descriptors, self.request))
+                    .min()
+                else {
+                    return;
+                };
+                // Only the winning composite participates in coverage. Never
+                // fall back to another style (e.g. Regular) within this family.
+                for (id, rule) in rules
+                    .filter(|(_, r)| matching::rule_key(r.face.descriptors, self.request) == winner_key)
+                {
+                    self.candidates.push(match rule.resource() {
+                        None => Candidate::Deferred(rule),
+                        Some(resource) => Candidate::Loaded(Selection {
+                            source: SourceId::Rule(id),
+                            resource: resource.clone(),
+                            face: Some(&rule.face),
+                            request: self.request,
+                            matched: matching::resolve_rule_member(
+                                rule.face.descriptors,
+                                resource.model().axes(),
+                                self.request,
+                            ),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    fn candidate(&mut self, index: usize) -> Option<&Candidate<'a>> {
+        while self.candidates.len() <= index {
+            if let Some(&id) = self.pending_generic.get(self.next_generic) {
+                self.next_generic += 1;
+                if let Some(font) = self.installed(id) {
+                    self.candidates.push(Candidate::Generic(font));
+                }
+                continue;
+            }
+            let family = self.families.get(self.next_family)?;
+            self.next_family += 1;
+            self.expand(family);
+        }
+        Some(&self.candidates[index])
+    }
+
+    /// CSS first available font checks space against unicode-range, not cmap.
+    pub(crate) fn first_available(&mut self) -> Option<Selection<'a>> {
+        let mut requested = false;
+        for i in 0.. {
+            match self.candidate(i) {
+                None => break,
+                Some(Candidate::Loaded(font) | Candidate::Generic(font)) if font.includes(' ') => {
+                    return Some(font.clone());
+                }
+                Some(Candidate::Deferred(rule)) if !requested && rule.face.includes(' ') => {
+                    Candidate::request(rule);
+                    requested = true;
+                }
+                _ => {}
+            }
+        }
+        // Fall back to the platform default cascade when no family in `font-family`
+        // provided an available face covering U+0020.
+        self.fallback
+            .get(
+                0,
+                self.fonts,
+                self.request,
+                &mut self.face_scratch,
+                |out| self.fonts.system.fallback(Script::from_bytes(*b"Latn"), self.language, out),
+            )
+            .cloned()
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        cluster: &mut CharCluster,
+        script: Script,
+    ) -> Option<Selection<'a>> {
+        let private = cluster.chars().iter().any(|c| {
+            matches!(c.ch as u32,
+            0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
+        });
+        let mut best = None;
+        let mut coverage = Coverage::NONE;
+        let mut requested = false;
+        let mut consider = |font: &Selection<'a>, cluster: &mut CharCluster| {
+            let mut map = None;
+            let value = cluster.calculate_coverage(|ch| {
+                font.includes(ch)
+                    && map
+                        .get_or_insert_with(|| font.resource.model().charmap())
+                        .map_unicode(ch)
+                        .is_some_and(|id| id.to_u32() != 0)
+            });
+            // Don't use a face even for .notdef if its unicode-range
+            // excludes the entire cluster: the font may actually map it.
+            if map.is_none() && !value.is_complete() {
+                return false;
+            }
+            if best.is_none() || value > coverage {
+                best = Some(font.clone());
+                coverage = value;
+            }
+            value.is_complete()
+        };
+        for i in 0.. {
+            match self.candidate(i) {
+                None => break,
+                Some(Candidate::Generic(_)) if private => continue,
+                Some(Candidate::Loaded(font) | Candidate::Generic(font)) => {
+                    if consider(font, cluster) {
+                        return best;
+                    }
+                }
+                Some(Candidate::Deferred(rule)) if !requested => {
+                    // Use the same decomposition and space substitutions as cmap coverage.
+                    let mut eligible = false;
+                    cluster.calculate_coverage(|ch| {
+                        eligible |= rule.face.includes(ch);
+                        false
+                    });
+                    if eligible {
+                        Candidate::request(rule);
+                        requested = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Private-use characters may only use explicitly named families.
+        if private {
+            return best;
+        }
+        if cluster.is_emoji() {
+            for i in 0.. {
+                let Some(font) = self.emoji.get(
+                    i,
+                    self.fonts,
+                    self.request,
+                    &mut self.face_scratch,
+                    |out| self.fonts.system.generic(GenericFamily::Emoji, out),
+                ) else {
+                    break;
+                };
+                if consider(font, cluster) {
+                    return best;
+                }
+            }
+        }
+        for i in 0.. {
+            let Some(font) = self.fallback.get(
+                i,
+                self.fonts,
+                self.request,
+                &mut self.face_scratch,
+                |out| self.fonts.system.fallback(script, self.language, out),
+            ) else {
+                break;
+            };
+            if consider(font, cluster) {
+                return best;
+            }
+        }
+        let chars: SmallVec<[char; 8]> = cluster.chars().iter().map(|c| c.ch).collect();
+        if let Some(id) = self.fonts.system.fallback_for_text(&chars, self.language)
+            && let Some(font) = self.installed(id)
+        {
+            consider(&font, cluster);
+        }
+        best
+    }
+}

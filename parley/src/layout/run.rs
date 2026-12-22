@@ -9,8 +9,8 @@ use crate::layout::spacing::{Gaps, RunGaps};
 use crate::style::Brush;
 
 use core::ops::Range;
-use fontique::Synthesis;
 use parlance::BidiLevel;
+use parlance::Synthesis;
 use parley_engine::{
     Atom, Atoms, FontMetrics, Glyph, Graphemes, NormalizedCoord, ShapedClusterGlyphs, ShapedRun,
     ShapedSlice,
@@ -76,14 +76,7 @@ impl<'a, B: Brush> Run<'a, B> {
 
     /// Returns the font for the run.
     pub fn font(&self) -> &'a FontData {
-        &self
-            .layout
-            .data
-            .shaped_text
-            .fonts()
-            .get(self.shaped.font_index)
-            .unwrap()
-            .font
+        &self.layout.data.fonts[self.data.font_index]
     }
 
     /// Returns the font size for the run.
@@ -92,7 +85,7 @@ impl<'a, B: Brush> Run<'a, B> {
     }
 
     /// Returns the font attributes for the run.
-    pub fn font_attrs(&self) -> &'a fontique::Attributes {
+    pub fn font_attrs(&self) -> &'a crate::font::Attributes {
         &self.data.font_attrs
     }
 

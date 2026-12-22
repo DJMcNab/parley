@@ -69,7 +69,7 @@ pub struct Style<B: Brush> {
     ///
     /// This is useful for consumers exposing the text to assistive technologies,
     /// which use it to select an appropriate pronunciation.
-    pub locale: Option<fontique::Language>,
+    pub locale: Option<parlance::Language>,
 }
 
 /// Underline or strikethrough decoration.
@@ -109,7 +109,7 @@ pub struct IndentOptions {
 
 /// The inherent metrics of a span.
 ///
-/// These metrics are based only on the [first available font](fontique::Query::first_available_font), and don't
+/// These metrics are based only on the [first available font](https://drafts.csswg.org/css-fonts-4/#first-available-font), and don't
 /// take into account any fallback fonts (in contrast to, say, [`LineMetrics`]).
 ///
 /// Available through [`GlyphRun::span_metrics`](crate::GlyphRun::span_metrics) and, for the

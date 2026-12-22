@@ -24,11 +24,11 @@
 //!
 //! ```rust,no_run
 //! # // We only compile this doctest because we don't have a font available.
-//! # use parley_engine::{Analysis, AnalysisOptions, Analyzer, FontInstanceRef, FontSelector, ShapedText, ShapeOptions, Shaper};
+//! # use parley_engine::{Analysis, AnalysisOptions, Analyzer, Font, FontSelector, ShapedText, ShapeOptions, Shaper};
 //! # use parley_engine::shape::CharCluster;
-//! # use parley_engine::itemize::{Segment, TextRange};
+//! # use parley_engine::itemize::Segment;
 //! #
-//! # fn select_font_for(_cluster: &mut CharCluster) -> Option<FontInstanceRef<'static>> {
+//! # fn select_font_for(_cluster: &mut CharCluster) -> Option<&'static Font> {
 //! #     unimplemented!()
 //! # }
 //! #
@@ -38,24 +38,25 @@
 //!     fn select_font(
 //!         &mut self,
 //!         _segment: &Segment,
-//!         cluster: &mut CharCluster,
-//!     ) -> Option<FontInstanceRef<'_>> {
-//!         select_font_for(cluster)
-//!     }
-//!
-//!     fn shape_options(
-//!         &mut self,
-//!         _segment: &Segment,
-//!         _run: TextRange,
-//!         _font: FontInstanceRef<'_>,
-//!     ) -> ShapeOptions<'_> {
-//!         ShapeOptions {
+//!         clusters: &mut parley_engine::ClusterCursor<'_>,
+//!     ) -> Option<ShapeOptions<'_>> {
+//!         let font = select_font_for(clusters.peek()?)?;
+//!         clusters.advance();
+//!         // Shape adjacent clusters together while they select the same font.
+//!         while let Some(cluster) = clusters.peek() {
+//!             if select_font_for(cluster).is_none_or(|next| !core::ptr::eq(next, font)) {
+//!                 break;
+//!             }
+//!             clusters.advance();
+//!         }
+//!         Some(ShapeOptions {
+//!             font,
+//!             user_data: 0,
 //!             font_size: 16.0,
 //!             point_size: 16.0,
 //!             language: None,
 //!             features: &[],
-//!             variations: &[],
-//!         }
+//!         })
 //!     }
 //! }
 //!
@@ -148,9 +149,9 @@ pub mod itemize;
 mod lru_cache;
 pub mod shape;
 
-pub use linebender_resource_handle::FontData;
-pub use parlance::{BaseDirection, NormalizedCoord, Synthesis};
+pub use parlance::{BaseDirection, NormalizedCoord};
 pub use parley_data::TextSpacingTrimClass;
+pub use read_fonts::model::Font;
 
 pub use analysis::{Analysis, AnalysisDataSources, CharInfo, DictionaryProvider};
 pub use analyzer::{AnalysisOptions, Analyzer, InlineObject, LineBreakConfig};
@@ -158,5 +159,5 @@ pub use glyph::Glyph;
 pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
 pub use shape::shaped_text::{FontMetrics, ShapedRun, ShapedText};
 pub use shape::shaper::{
-    FontInstance, FontInstanceRef, FontSelector, RangedFeature, ShapeOptions, Shaper,
+    ClusterCursor, FontSelector, RangedFeature, ShapeOptions, Shaper,
 };

@@ -957,16 +957,11 @@ impl Grapheme {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{sync::Arc, vec};
-
-    use linebender_resource_handle::{Blob, FontData};
-    use parlance::Synthesis;
+    use alloc::vec;
 
     use crate::{
-        Analysis, AnalysisOptions, Analyzer, FontInstance, FontInstanceRef, FontSelector,
-        ShapeOptions, ShapedText, Shaper,
-        itemize::{Segment, TextRange},
-        shape::CharCluster,
+        Analysis, AnalysisOptions, Analyzer, ClusterCursor, Font, FontSelector, ShapeOptions,
+        ShapedText, Shaper, itemize::Segment,
     };
 
     const ROBOTO: &[u8] =
@@ -974,31 +969,24 @@ mod tests {
 
     /// A [`FontSelector`] shaping everything with a single font.
     struct SingleFont {
-        font: FontInstance,
+        font: Font,
     }
 
     impl FontSelector for SingleFont {
         fn select_font(
             &mut self,
             _segment: &Segment,
-            _cluster: &mut CharCluster,
-        ) -> Option<FontInstanceRef<'_>> {
-            Some(self.font.as_ref())
-        }
-
-        fn shape_options(
-            &mut self,
-            _segment: &Segment,
-            _run: TextRange,
-            _font: FontInstanceRef<'_>,
-        ) -> ShapeOptions<'_> {
-            ShapeOptions {
+            clusters: &mut ClusterCursor<'_>,
+        ) -> Option<ShapeOptions<'_>> {
+            while clusters.advance() {}
+            Some(ShapeOptions {
+                font: &self.font,
+                user_data: 0,
                 font_size: 32.0,
                 point_size: 32.0,
                 language: None,
                 features: &[],
-                variations: &[],
-            }
+            })
         }
     }
 
@@ -1017,11 +1005,8 @@ mod tests {
         analysis
     }
 
-    fn font_instance(font_data: &'static [u8]) -> FontInstance {
-        FontInstance {
-            font: FontData::new(Blob::new(Arc::new(font_data)), 0),
-            synthesis: Synthesis::default(),
-        }
+    fn font_instance(font_data: &'static [u8]) -> Font {
+        Font::new(font_data, 0).unwrap()
     }
 
     fn shape_with_font(text: &str, font_data: &'static [u8]) -> ShapedText {

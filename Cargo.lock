@@ -2690,7 +2690,6 @@ version = "0.14.0"
 dependencies = [
  "bytemuck",
  "core_maths",
- "fontique",
  "hashbrown",
  "icu_properties",
  "linebender_resource_handle",
@@ -2699,7 +2698,9 @@ dependencies = [
  "parley_dev",
  "parley_engine",
  "peniko",
+ "read-fonts 0.47.0",
  "smallvec",
+ "unicase",
 ]
 
 [[package]]
@@ -2746,10 +2747,10 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "icu_segmenter",
- "linebender_resource_handle",
  "parlance",
  "parley_data",
  "parley_emoji",
+ "read-fonts 0.47.0",
 ]
 
 [[package]]
@@ -2785,7 +2786,6 @@ name = "parley_tests"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
- "fontique",
  "oxipng",
  "parley",
  "parley_data",
@@ -3984,6 +3984,12 @@ dependencies = [
  "web-time",
  "winit",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

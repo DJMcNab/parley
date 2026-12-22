@@ -23,7 +23,7 @@ use core::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use fontique::{Blob, Collection, CollectionOptions, SourceCache};
+use parley::Blob;
 use parley::{
     CHROMIUM_LINE_BREAK_OVERRIDE, FontContext, FontFamily, Layout, LayoutContext, StyleProperty,
 };
@@ -82,15 +82,9 @@ fn check_font(font_family: &str, expected_residuals: u64) {
         font.family
     );
 
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: false,
-    });
-    collection.register_fonts(Blob::new(Arc::new(font.bytes.to_vec())), None);
-    let mut font_cx = FontContext {
-        collection,
-        source_cache: SourceCache::default(),
-    };
+    let mut collection = FontContext::new();
+    collection.register_fonts(Blob::new(Arc::new(font.bytes.to_vec())));
+    let mut font_cx = collection;
 
     let mut layout_cx = LayoutContext::<()>::new();
 

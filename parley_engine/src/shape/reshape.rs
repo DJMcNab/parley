@@ -13,7 +13,7 @@ use harfrust::ShapeOptions as HarfShapeOptions;
 use crate::{
     Glyph, ShapedRun, ShapedSlice, ShapedText,
     itemize::TextRange,
-    lru_cache::{LruCache, LruStore},
+    lru_cache::LruStore,
     shape::{
         ShapedCluster, cache,
         shaped_text::push_glyph_buffer,
@@ -419,8 +419,7 @@ struct CachedFragment {
 /// Roboto, which even kerns spaces). That may then require reshaping most of the line, with the
 /// result rarely differing from [`Self::line`].
 pub struct Reshaper {
-    shape_data_cache: LruCache<cache::ShapeDataKey, harfrust::Font>,
-    shape_plan_cache: LruStore<(cache::ShapeDataKey, harfrust::ShapePlan)>,
+    shape_plan_cache: LruStore<(crate::Font, harfrust::ShapePlan)>,
 
     buffer: harfrust::Buffer,
     features: Vec<harfrust::Feature>,
@@ -432,7 +431,6 @@ impl Default for Reshaper {
     fn default() -> Self {
         const MAX_ENTRIES: usize = 16;
         Self {
-            shape_data_cache: LruCache::new(MAX_ENTRIES),
             shape_plan_cache: LruStore::new(MAX_ENTRIES),
 
             buffer: harfrust::Buffer::new(),
@@ -1170,22 +1168,7 @@ impl Reshaper {
     ///
     /// Returns the font unit scale.
     fn shape_like_run(&mut self, shaped: &ShapedText, run: &ShapedRun) -> f32 {
-        let font = &shaped.fonts()[run.font_index];
-        let face = cache::ShapeDataKey::new(font.font.data.id(), font.font.index);
-        let base_font = self.shape_data_cache.entry(face, || {
-            let (data, _) = font.font.data.clone().into_raw_parts();
-            // TODO: How do we want to handle errors like this?
-            harfrust::Font::new(data, font.font.index).unwrap()
-        });
-        // The run's coordinates already include the synthesis's and the item's variations.
-        let instance = base_font
-            .instance_builder()
-            .normalized_coords(
-                shaped.normalized_coords()[run.normalized_coords_range]
-                    .iter()
-                    .map(|coord| harfrust::font::NormalizedCoord::from_bits(coord.to_bits())),
-            )
-            .build();
+        let instance = &shaped.fonts()[run.font_index];
 
         let direction = if run.bidi_level.is_rtl() {
             harfrust::Direction::RightToLeft
@@ -1195,21 +1178,23 @@ impl Reshaper {
         let hb_script = script_to_harfrust(run.script);
         let language = language_to_harfrust(run.language.as_ref());
         // Ensure that this logic is the same as in parley_engine/src/shape/shaper.rs
-        let plan_key = harfrust::ShapePlanKey::new(&instance, Some(hb_script), direction)
+        let plan_key = harfrust::ShapePlanKey::new(instance, Some(hb_script), direction)
             .language(language.as_ref())
             .features(&self.features);
         let (_, shaper_plan) = self
             .shape_plan_cache
-            .entry(|(cached_face, plan)| face == *cached_face && plan_key.matches(plan))
+            .entry(|(cached_face, plan)| {
+                cache::same_face(instance, cached_face) && plan_key.matches(plan)
+            })
             .or_insert_with(|| {
                 let plan = harfrust::ShapePlan::new(
-                    &instance,
+                    instance,
                     direction,
                     Some(hb_script),
                     language.as_ref(),
                     &self.features,
                 );
-                (face, plan)
+                (instance.clone(), plan)
             });
 
         let buffer = &mut self.buffer;
@@ -1224,7 +1209,7 @@ impl Reshaper {
         buffer.set_language(language);
 
         harfrust::shape(
-            &harfrust::ShaperFont::new(&instance),
+            &harfrust::ShaperFont::new(instance),
             buffer,
             HarfShapeOptions::new()
                 .plan(Some(shaper_plan))

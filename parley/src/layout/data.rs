@@ -21,10 +21,12 @@ use parley_engine::{ShapedRun, ShapedSlice, ShapedText};
 /// `HarfRust`-based run data
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RunData {
+    /// Index into [`LayoutData::fonts`].
+    pub(crate) font_index: usize,
     /// Font attributes, needed for accessibility.
-    pub(crate) font_attrs: fontique::Attributes,
-    /// Synthesis for rendering (contains variation settings)
-    pub(crate) synthesis: fontique::Synthesis,
+    pub(crate) font_attrs: crate::font::Attributes,
+    /// Geometric synthesis suggestions for rendering (embolden, skew).
+    pub(crate) synthesis: parlance::Synthesis,
     /// The line height
     pub line_height: f32,
     /// Additional spacing inserted between this run's atoms.
@@ -252,6 +254,8 @@ pub(crate) struct LayoutData<B: Brush> {
 
     // Output of shaping (input to line breaking)
     pub(crate) shaped_text: ShapedText,
+    /// Renderer handles indexed by [`RunData::font_index`], deduplicated by `(blob_id, index)`.
+    pub(crate) fonts: Vec<crate::FontData>,
     pub(crate) runs: Vec<RunData>,
 
     // Settings for line breaking and alignment
@@ -306,6 +310,7 @@ impl<B: Brush> Default for LayoutData<B> {
             inline_boxes: Vec::new(),
             floated_boxes: Vec::new(),
             shaped_text: ShapedText::new(),
+            fonts: Vec::new(),
             runs: Vec::new(),
             lines: Vec::new(),
             line_items: Vec::new(),
@@ -339,6 +344,7 @@ impl<B: Brush> LayoutData<B> {
         self.inline_boxes.clear();
         self.floated_boxes.clear();
         self.shaped_text.clear();
+        self.fonts.clear();
         self.runs.clear();
         self.lines.clear();
         self.line_items.clear();
@@ -373,6 +379,8 @@ impl<B: Brush> LayoutData<B> {
     pub(crate) fn process_shaped_run(
         &mut self,
         shaped_run_idx: usize,
+        font_index: usize,
+        synthesis: parlance::Synthesis,
         run_style: &ResolvedStyle<B>,
         spacing: Spacing,
         char_styles: &[u16],
@@ -426,14 +434,14 @@ impl<B: Brush> LayoutData<B> {
             })
         };
 
-        let font = &self.shaped_text.fonts()[shaped_run.font_index];
         let run = RunData {
-            font_attrs: fontique::Attributes {
+            font_index,
+            font_attrs: crate::font::Attributes {
                 width: run_style.font_width,
                 weight: run_style.font_weight,
                 style: run_style.font_style,
             },
-            synthesis: font.synthesis,
+            synthesis,
             line_height,
             spacing,
             run_box,

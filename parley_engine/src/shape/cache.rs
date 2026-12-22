@@ -1,78 +1,34 @@
 // Copyright 2025 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use alloc::boxed::Box;
-use parlance::FontVariation;
+use read_fonts::model::Font;
 
-#[derive(PartialEq, Eq, Copy, Clone)]
-pub(crate) struct ShapeDataKey {
-    /// The font collection's blob ID.
-    font_blob_id: u64,
-    /// The font's index in the font collection.
-    font_index: u32,
+/// read-fonts keeps the source inside the shared face, not the variation
+/// instance. Clones and derived instances share it; independently opened
+/// faces (including different indices in a collection) don't. Compare only
+/// live fonts: retaining a bare address would allow reuse after eviction.
+pub(crate) fn same_face(a: &Font, b: &Font) -> bool {
+    core::ptr::eq(a.source(), b.source())
 }
 
-impl ShapeDataKey {
-    pub(crate) const fn new(font_blob_id: u64, font_index: u32) -> Self {
-        Self {
-            font_blob_id,
-            font_index,
-        }
-    }
+/// Whether two fonts represent the same opened face at the same variation location.
+pub(crate) fn same_instance(a: &Font, b: &Font) -> bool {
+    same_face(a, b) && a.normalized_coords() == b.normalized_coords()
 }
 
-pub(crate) struct ShapeInstanceId {
-    /// The font collection's blob ID.
-    font_blob_id: u64,
-    /// The font's index in the font collection.
-    font_index: u32,
-    synthesis: parlance::Synthesis,
-    variations: Option<Box<[FontVariation]>>,
-}
-
-pub(crate) struct ShapeInstanceKey<'a> {
-    /// The font collection's blob ID.
-    font_blob_id: u64,
-    /// The font's index in the font collection.
-    font_index: u32,
-    synthesis: &'a parlance::Synthesis,
-    variations: Option<&'a [FontVariation]>,
-}
-
-impl<'a> ShapeInstanceKey<'a> {
-    pub(crate) const fn new(
-        font_blob_id: u64,
-        font_index: u32,
-        synthesis: &'a parlance::Synthesis,
-        variations: Option<&'a [FontVariation]>,
-    ) -> Self {
-        Self {
-            font_blob_id,
-            font_index,
-            synthesis,
-            variations,
-        }
-    }
-}
-
-impl PartialEq<ShapeInstanceId> for ShapeInstanceKey<'_> {
-    #[inline(always)]
-    fn eq(&self, key: &ShapeInstanceId) -> bool {
-        self.font_blob_id == key.font_blob_id
-            && self.font_index == key.font_index
-            && *self.synthesis == key.synthesis
-            && self.variations == key.variations.as_deref()
-    }
-}
-
-impl<'a> From<ShapeInstanceKey<'a>> for ShapeInstanceId {
-    #[inline(always)]
-    fn from(key: ShapeInstanceKey<'a>) -> Self {
-        Self {
-            font_blob_id: key.font_blob_id,
-            font_index: key.font_index,
-            synthesis: *key.synthesis,
-            variations: key.variations.map(|v| v.to_vec().into()),
-        }
-    }
+#[test]
+fn cache_identity_is_shared_by_clones_and_derived_locations() {
+    let bytes: &[u8] =
+        include_bytes!("../../../parley_dev/assets/fonts/roboto_fonts/RobotoFlex-VariableFont.ttf");
+    let base = Font::new(bytes, 0).unwrap();
+    let derived = base
+        .instance_builder()
+        .variations([read_fonts::model::Variation::new(
+            read_fonts::types::Tag::new(b"wght"),
+            700.,
+        )])
+        .build();
+    assert!(same_face(&base, &base.clone()));
+    assert!(same_face(&base, &derived));
+    assert!(!same_face(&base, &Font::new(bytes, 0).unwrap()));
 }

@@ -19,7 +19,7 @@ pub use font::{
     FontFamily, FontFamilyName, FontFeature, FontFeatures, FontStyle, FontVariation,
     FontVariations, FontWeight, FontWidth, GenericFamily,
 };
-pub use fontique::Language;
+pub use parlance::Language;
 pub use parlance::{
     LineBreak, OverflowWrap, TextSpacingTrim, TextSpacingTrimAdjacent, TextSpacingTrimEnd,
     TextSpacingTrimStart, TextWrapMode, WordBreak,

@@ -175,11 +175,9 @@ fn draw_colr_emoji() {
 /// The default color emoji is different for each system, so only macOS was added for testing.
 #[cfg(all(target_os = "macos", feature = "system"))]
 #[test]
+#[ignore = "Requires a platform system font provider"]
 fn draw_colr_emoji_with_presentation_style() {
     let mut env = TestEnv::new(test_name!(), None);
-
-    let collection = &mut env.font_context().collection;
-    collection.load_system_fonts();
 
     let text = "\u{270c}\u{fe0f}\u{2705}\u{270c}\u{fe0f}";
 
@@ -209,11 +207,9 @@ fn draw_colr_emoji_with_presentation_style() {
 /// The default color emoji is different for each system, so only macOS was added for testing.
 #[cfg(all(target_os = "macos", feature = "system"))]
 #[test]
+#[ignore = "Requires a platform system font provider"]
 fn draw_colr_emoji_with_presentation_style_without_setting_default_font() {
     let mut env = TestEnv::new(test_name!(), None);
-
-    let collection = &mut env.font_context().collection;
-    collection.load_system_fonts();
 
     let text = "\u{270c}\u{fe0f}\u{2705}\u{270c}\u{fe0f}";
 

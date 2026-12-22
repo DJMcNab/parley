@@ -55,10 +55,10 @@ pub(crate) fn assert_eq_layout_data<B: Brush>(a: &LayoutData<B>, b: &LayoutData<
     assert_eq!(a.width, b.width, "{case} width mismatch");
     assert_eq!(a.full_width, b.full_width, "{case} full_width mismatch");
     assert_eq!(a.height, b.height, "{case} height mismatch");
+    assert_eq!(a.fonts, b.fonts, "{case} fonts mismatch");
     assert_eq!(
-        a.shaped_text.fonts(),
-        b.shaped_text.fonts(),
-        "{case} fonts mismatch"
+        a.shaped_text, b.shaped_text,
+        "{case} shaped_text mismatch"
     );
     assert_eq!(
         a.shaped_text.normalized_coords(),

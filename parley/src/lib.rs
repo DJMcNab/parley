@@ -10,7 +10,7 @@
 //! Some key types are:
 //!
 //! - [`FontContext`][] and [`LayoutContext`][] are resources which should be shared globally (or at coarse-grained boundaries).
-//!   - [`FontContext`][] is database of fonts.
+//!   - [`FontContext`][] is a registry of author-provided fonts, shareable across workers.
 //!   - [`LayoutContext`][] is scratch space that allows for reuse of allocations between layouts.
 //! - Builders for creating a [`Layout`][]:
 //!   - [`RangedBuilder`][]: styles specified as a flat `Vec` of property spans
@@ -37,14 +37,18 @@
 //! // Create a FontContext (font database) and LayoutContext (scratch space).
 //! // These are both intended to be constructed rarely (perhaps even once per app):
 //! let mut font_cx = FontContext::new();
+//! // Supply the font bytes before layout. There is no system discovery in this spike.
+//! let roboto = include_bytes!("../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+//! font_cx.register_fonts(parley::Blob::new(std::sync::Arc::new(&roboto[..])));
 //! let mut layout_cx = LayoutContext::new();
 //!
 //! // Create a `RangedBuilder` or a `TreeBuilder`, which are used to construct a `Layout`.
 //! const DISPLAY_SCALE : f32 = 1.0;
 //! const TEXT : &str = "Lorem\u{FFFC} Ipsum...";
-//! let mut builder = layout_cx.ranged_builder(&mut font_cx, &TEXT, DISPLAY_SCALE, true);
+//! let mut builder = layout_cx.ranged_builder(&font_cx, &TEXT, DISPLAY_SCALE, true);
 //!
 //! // Set default styles that apply to the entire layout
+//! builder.push_default(parley::FontFamily::named("Roboto"));
 //! builder.push_default(StyleProperty::FontSize(16.0));
 //!
 //! // Set a style that applies to the first 4 characters
@@ -88,8 +92,7 @@
 //!   This is useful for `no_std` environments.
 //!   However, note that the `libm` crate is not as efficient as the standard library.
 //! - `bytemuck`: Forwarded to [`parlance`][] which then implements traits from `bytemuck` on its types.
-//! - `system` (enabled by default): Enable support for system font backends.
-//!   This also enables `std`.
+//! - `system`: Compatibility alias for `std`; no system font backends in this spike.
 //! - `complex-scripts`: Enable dictionary-based line and word breaking for complex scripts (CJK, Thai, Khmer, Lao, Myanmar).
 //!   When disabled, a lightweight segmenter is used that falls back to character-level breaks for those scripts.
 //!   See [`DictionaryProvider`][] for full details.
@@ -128,12 +131,10 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-pub use fontique;
-
 mod analysis;
 mod builder;
 mod context;
-mod font;
+pub mod font;
 mod inline_box;
 mod resolve;
 mod shape;
@@ -148,7 +149,7 @@ pub mod style;
 #[cfg(test)]
 mod tests;
 
-pub use linebender_resource_handle::FontData;
+pub use linebender_resource_handle::{Blob, FontData};
 pub use parlance::BaseDirection;
 pub use parley_engine::DictionaryProvider;
 pub use parley_engine::break_overrides::{

@@ -384,11 +384,11 @@ fn fallback_font_glyphs_only_size_the_line_for_normal_line_height() {
     // CSS Inline 3 § 4.1: with a non-`normal` `line-height`, a span box's layout bounds derive
     // solely from its first available font, ignoring glyphs from fallback fonts.
     let mut fcx = create_font_context();
-    let kufi = fcx.collection.family_id("Noto Kufi Arabic").unwrap();
-    fcx.collection
-        .set_fallbacks(fontique::Script::from_bytes(*b"Arab"), [kufi].into_iter());
     let mut lcx: LayoutContext<ColorBrush> = LayoutContext::new();
-    let roboto = [parlance::FontFamilyName::Named("Roboto".into())];
+    let roboto = [
+        parlance::FontFamilyName::named("Roboto"),
+        parlance::FontFamilyName::named("Noto Kufi Arabic"),
+    ];
     let mut line_height = |text: &str, line_height: LineHeight| {
         let mut builder = lcx.tree_builder(
             &mut fcx,

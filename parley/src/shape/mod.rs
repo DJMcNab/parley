@@ -4,9 +4,10 @@
 //! Text shaping implementation using `harfrust`for shaping
 //! and `icu` for text analysis.
 
+use crate::font::{InstanceCache, Query};
 use alloc::vec::Vec;
-use parley_engine::shape::{CharCluster, Coverage};
-use parley_engine::{Analysis, FontInstance, FontInstanceRef, RangedFeature, ShapeOptions, Shaper};
+use parley_engine::{Analysis, ClusterCursor, RangedFeature, ShapeOptions, Shaper};
+use smallvec::SmallVec;
 
 use super::layout::Layout;
 use super::resolve::{ResolveContext, ResolvedStyle, StyleRun};
@@ -15,8 +16,7 @@ use crate::FloatedBox;
 use crate::text_spacing_trim::push_trim_features;
 use crate::{FontContext, FontData, Spacing};
 
-use fontique::{self, Query, QueryCandidate, QueryFamily, QueryFont};
-use parlance::{GenericFamily, Tag};
+use parlance::{FontVariation, Synthesis, Tag};
 
 /// If these font features are passed to the shaper, optional ligatures are not applied.
 ///
@@ -78,12 +78,13 @@ pub(crate) fn push_shaping_boundaries<B: Brush>(
 
 pub(crate) fn shape_text<'a, B: Brush>(
     rcx: &'a ResolveContext,
-    fcx: &'a mut FontContext,
+    fcx: &'a FontContext,
     styles: &'a [ResolvedStyle<B>],
     shaping_splits: &[usize],
     analysis: &Analysis,
     char_style_indices: &[u16],
     scx: &mut Shaper,
+    instances: &mut InstanceCache,
     text: &str,
     layout: &mut Layout<B>,
     features_scratch: &mut Vec<RangedFeature>,
@@ -95,35 +96,44 @@ pub(crate) fn shape_text<'a, B: Brush>(
         return;
     }
 
-    let mut fq = fcx.collection.query(&mut fcx.source_cache);
-
-    let font_selector = FontSelector::new(
-        &mut fq,
-        rcx,
-        styles,
-        char_style_indices,
-        analysis,
-        features_scratch,
-        scale,
-    );
-
-    scx.shape_text(
-        text,
-        analysis,
-        char_style_indices,
-        shaping_splits,
-        font_selector,
-        false,
-        &mut layout.data.shaped_text,
-    );
+    let mut run_meta = SmallVec::new();
+    {
+        let font_selector = FontSelector {
+            fonts: &mut layout.data.fonts,
+            run_meta: &mut run_meta,
+            instances,
+            fcx,
+            rcx,
+            styles,
+            char_style_indices,
+            analysis,
+            features_scratch,
+            scale,
+            variations: SmallVec::new(),
+            active_font: None,
+            pending: None,
+        };
+        scx.shape_text(
+            text,
+            analysis,
+            char_style_indices,
+            shaping_splits,
+            font_selector,
+            false,
+            &mut layout.data.shaped_text,
+        );
+    }
 
     for shaped_run_idx in 0..layout.data.shaped_text.runs().len() {
         let shaped_run = &layout.data.shaped_text.runs()[shaped_run_idx];
+        let (font_index, synthesis) = run_meta[shaped_run.user_data as usize];
         let run_style_index = char_style_indices[shaped_run.range.char_range.start];
         let run_style = &styles[usize::from(run_style_index)];
 
         layout.data.process_shaped_run(
             shaped_run_idx,
+            font_index,
+            synthesis,
             run_style,
             Spacing::new(
                 run_style.word_spacing,
@@ -135,89 +145,64 @@ pub(crate) fn shape_text<'a, B: Brush>(
     }
 }
 
-/// The font to use if a font query doesn't return any font candidates at all.
-#[derive(Debug)]
-enum LastResortFont {
-    Unresolved,
-    Resolved(FontInstance),
-    Unavailable,
-}
-
-struct FontSelector<'a, 'b, B: Brush> {
-    query: &'b mut Query<'a>,
-    fonts_id: Option<usize>,
+struct FontSelector<'a, 's, B: Brush> {
+    fonts: &'s mut Vec<FontData>,
+    run_meta: &'s mut SmallVec<[(usize, Synthesis); 4]>,
+    instances: &'s mut InstanceCache,
+    fcx: &'a FontContext,
     rcx: &'a ResolveContext,
     styles: &'a [ResolvedStyle<B>],
-    char_style_indices: &'b [u16],
-    analysis: &'b Analysis,
-    features_scratch: &'b mut Vec<RangedFeature>,
+    char_style_indices: &'a [u16],
+    analysis: &'a Analysis,
+    features_scratch: &'a mut Vec<RangedFeature>,
+    variations: SmallVec<[FontVariation; 4]>,
+    active_font: Option<parley_engine::Font>,
     scale: f32,
-    /// Style index of the last cluster a font was selected for.
-    style_index: u16,
-    attrs: fontique::Attributes,
-
-    /// Whether [`Self::query`] yields any font, cached.
-    query_yields_font: Option<bool>,
-
-    /// The font to use if [`Self::query`] doesn't return any font.
-    last_resort_font: LastResortFont,
-}
-
-impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
-    /// Construct a new `FontSelector`.
-    ///
-    /// If `query` ends up not returning a font for a query, the `last_resort_font` is returned
-    /// instead.
-    fn new(
-        query: &'b mut Query<'a>,
-        rcx: &'a ResolveContext,
-        styles: &'a [ResolvedStyle<B>],
-        char_style_indices: &'b [u16],
-        analysis: &'b Analysis,
-        features_scratch: &'b mut Vec<RangedFeature>,
-        scale: f32,
-    ) -> Self {
-        let attrs = fontique::Attributes::default();
-
-        Self {
-            query,
-            fonts_id: None,
-            rcx,
-            styles,
-            char_style_indices,
-            analysis,
-            features_scratch,
-            scale,
-            style_index: 0,
-            attrs,
-            query_yields_font: None,
-            last_resort_font: LastResortFont::Unresolved,
-        }
-    }
+    // The first cluster of the next run has already been tested.
+    pending: Option<crate::font::Selection<'a>>,
 }
 
 impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
-    fn begin_segment(&mut self, segment: &parley_engine::itemize::Segment) {
-        let style_index = self.char_style_indices[segment.range.char_range.start];
-        let style = &self.styles[usize::from(style_index)];
-        self.query.set_fallbacks(fontique::FallbackKey::new(
-            segment.script,
-            style.locale.as_ref(),
-        ));
-        self.query_yields_font = None;
-    }
-
-    fn shape_options(
+    fn select_font(
         &mut self,
         segment: &parley_engine::itemize::Segment,
-        run: parley_engine::itemize::TextRange,
-        _font: FontInstanceRef<'_>,
-    ) -> ShapeOptions<'_> {
-        let style = &self.styles[usize::from(self.char_style_indices[run.char_range.start])];
+        clusters: &mut ClusterCursor<'_>,
+    ) -> Option<ShapeOptions<'_>> {
+        let first = clusters.peek()?;
+        let mut index = first.style_index();
+        let style = &self.styles[usize::from(index)];
+        let mut query = Query::new(self.fcx, self.rcx, style);
+        let selected = self
+            .pending
+            .take()
+            .or_else(|| query.select(first, segment.script))?;
+        clusters.advance();
+        while let Some(cluster) = clusters.peek() {
+            if index != cluster.style_index() {
+                index = cluster.style_index();
+                query = Query::new(self.fcx, self.rcx, &self.styles[usize::from(index)]);
+            }
+            // Revisit higher-priority candidates, even if the current face
+            // would cover this cluster too.
+            let Some(next) = query.select(cluster, segment.script) else {
+                break;
+            };
+            if !selected.same_run(&next) {
+                self.pending = Some(next);
+                break;
+            }
+            clusters.advance();
+        }
+        let run = clusters.consumed();
         let style_features = self.rcx.features(style.font_features).unwrap_or(&[]);
 
         let whole_run = (0..(run.char_range.end - run.char_range.start) as u32).into();
         self.features_scratch.clear();
+        self.features_scratch
+            .extend(selected.features().iter().map(|&feature| RangedFeature {
+                feature,
+                range: whole_run,
+            }));
         // Merge font features with letter-spacing ligature suppression.
         if style.letter_spacing != 0. && !segment.script.is_cursive() {
             self.features_scratch
@@ -241,209 +226,48 @@ impl<B: Brush> parley_engine::FontSelector for FontSelector<'_, '_, B> {
                 range: whole_run,
             }));
 
-        ShapeOptions {
+        selected.variations(
+            self.rcx
+                .variations(style.font_variations)
+                .unwrap_or_default(),
+            &mut self.variations,
+        );
+        let font_index = self
+            .fonts
+            .iter()
+            .position(|f| {
+                f.data.id() == selected.resource.blob_id() && f.index == selected.resource.index()
+            })
+            .unwrap_or_else(|| {
+                let index = self.fonts.len();
+                self.fonts.push(selected.resource.data());
+                index
+            });
+        let meta = (font_index, selected.synthesis());
+        let user_data = self
+            .run_meta
+            .iter()
+            .position(|&m| m == meta)
+            .unwrap_or_else(|| {
+                let index = self.run_meta.len();
+                self.run_meta.push(meta);
+                index
+            }) as u32;
+        let font = if self.variations.is_empty() {
+            self.active_font.insert(selected.resource.model().clone())
+        } else {
+            self.instances
+                .resolve_varied(selected.resource.model(), &self.variations)
+        };
+        Some(ShapeOptions {
+            font,
+            user_data,
             language: style.locale,
             font_size: style.font_size,
             // TODO: Keep the logical font size in `ResolvedStyle` instead of
             // dividing the scale back out.
             point_size: style.font_size / self.scale,
             features: self.features_scratch.as_slice(),
-            variations: self.rcx.variations(style.font_variations).unwrap_or(&[]),
-        }
-    }
-
-    fn select_font(
-        &mut self,
-        _segment: &parley_engine::itemize::Segment,
-        cluster: &mut CharCluster,
-    ) -> Option<FontInstanceRef<'_>> {
-        let style_index = cluster.style_index();
-        let is_emoji = cluster.is_emoji();
-
-        if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
-            self.style_index = style_index;
-            let style = &self.styles[style_index as usize];
-
-            let fonts_id = style.font_family.id();
-            let fonts = self.rcx.stack(style.font_family).unwrap_or(&[]);
-            let fonts = fonts.iter().copied().map(QueryFamily::Id);
-            if is_emoji {
-                use core::iter::once;
-                let emoji_family = QueryFamily::Generic(GenericFamily::Emoji);
-                self.query.set_families(fonts.chain(once(emoji_family)));
-                self.fonts_id = None;
-                self.query_yields_font = None;
-            } else if self.fonts_id != Some(fonts_id) {
-                self.query.set_families(fonts);
-                self.fonts_id = Some(fonts_id);
-                self.query_yields_font = None;
-            }
-
-            let attrs = fontique::Attributes {
-                width: style.font_width,
-                weight: style.font_weight,
-                style: style.font_style,
-            };
-            if self.attrs != attrs {
-                self.query.set_attributes(attrs);
-                self.attrs = attrs;
-                self.query_yields_font = None;
-            }
-        }
-
-        // Fall back to the last-resort font if the query doesn't yield a font (with a charmap) at
-        // all. This is checked before the actual query below due to lifetime issues. While this is
-        // not *too* expensive, once the new borrow checker (Polonius) is stable, we could remove
-        // this check and do the last-resort scan after the failed query:
-        // <https://blog.rust-lang.org/2026/08/04/enabling-polonius-alpha-on-nightly/>.
-        let query = &mut *self.query;
-        let query_yields_font = *self.query_yields_font.get_or_insert_with(|| {
-            let mut yields_font = false;
-            query.matches_with(|candidate| match candidate {
-                QueryCandidate::Font(font) if font.charmap().is_some() => {
-                    yields_font = true;
-                    fontique::QueryStatus::Stop
-                }
-                _ => fontique::QueryStatus::Continue,
-            });
-            yields_font
-        });
-        if !query_yields_font {
-            // The query may yield deferred fonts. Request the first the cluster is in range of.
-            query.matches_with(|candidate| match candidate {
-                QueryCandidate::Deferred(font) if in_unicode_range(&font, cluster) => {
-                    font.request();
-                    fontique::QueryStatus::Stop
-                }
-                _ => fontique::QueryStatus::Continue,
-            });
-
-            if matches!(self.last_resort_font, LastResortFont::Unresolved) {
-                if let Some(font) = any_font(self.query) {
-                    self.last_resort_font = LastResortFont::Resolved(FontInstance {
-                        font: FontData {
-                            data: font.blob,
-                            index: font.index,
-                        },
-                        synthesis: font.synthesis,
-                    });
-                } else {
-                    self.last_resort_font = LastResortFont::Unavailable;
-                }
-
-                self.fonts_id = None;
-            }
-
-            return if let LastResortFont::Resolved(ref font) = self.last_resort_font {
-                Some(font.as_ref())
-            } else {
-                None
-            };
-        }
-
-        let mut selected_font = None;
-        let mut best_coverage = Coverage::NONE;
-        let mut requested = false;
-
-        self.query.matches_with(|candidate| {
-            let font = match candidate {
-                QueryCandidate::Font(font) => font,
-                QueryCandidate::Deferred(font) => {
-                    // Only the first deferred font that the cluster is in range of is requested. It
-                    // may turn out not to be usable (e.g., it may not actually have glyphs for our
-                    // characters, or the user may not succeed in loading it and removes it). At
-                    // that point, once we're back here, it's possible subsequent deferred fonts get
-                    // yielded.
-                    if !requested && in_unicode_range(&font, cluster) {
-                        requested = true;
-                        font.request();
-                    }
-                    return fontique::QueryStatus::Continue;
-                }
-            };
-            // Only create the charmap if the character is the unicode range, as the the range check
-            // is a lot cheaper than creating the charmap. That matters if families are split into
-            // many subsets.
-            let mut charmap = None;
-            let coverage = cluster.calculate_coverage(|ch| {
-                font.in_unicode_range(ch)
-                    && charmap
-                        .get_or_insert_with(|| font.charmap())
-                        .as_ref()
-                        .and_then(|charmap| charmap.map(ch))
-                        // Any non-zero value indicates the existence of a glyph.
-                        .is_some_and(|g| g != 0)
-            });
-            if let Some(None) = charmap {
-                core::hint::cold_path();
-                return fontique::QueryStatus::Continue;
-            }
-            if coverage > best_coverage {
-                selected_font = Some(font);
-                best_coverage = coverage;
-
-                if coverage.is_complete() {
-                    fontique::QueryStatus::Stop
-                } else {
-                    fontique::QueryStatus::Continue
-                }
-            } else {
-                if selected_font.is_none() {
-                    selected_font = Some(font);
-                }
-                fontique::QueryStatus::Continue
-            }
-        });
-
-        selected_font.map(|font| FontInstanceRef {
-            data: &font.blob,
-            index: font.index,
-            synthesis: &font.synthesis,
         })
     }
-}
-
-/// Just query for any generic family's font from the font collection.
-///
-/// This sets generic families on `query`, so callers need to make sure to set families back again.
-/// This returns `None` if it doesn't find any fonts, but note this only checks generic families.
-///
-/// This can be used to have a font at hand for shaping, in case more sophisticated font querying
-/// returns no fonts.
-fn any_font(query: &mut Query<'_>) -> Option<QueryFont> {
-    let mut found = None;
-
-    // Try the system's generic text families.
-    //
-    // At this point, the font itself doesn't really matter: we mostly just need any font to work
-    // with. This has a cost, as it extends our query's candidate font families with all the generic
-    // families registered on the system. A better future may be to allow users to register some
-    // last resort in `fontique`, or pass it directly to `parley`.
-    query.set_families([
-        QueryFamily::Generic(GenericFamily::SansSerif),
-        QueryFamily::Generic(GenericFamily::Serif),
-        QueryFamily::Generic(GenericFamily::Monospace),
-    ]);
-    query.matches_with(
-        #[inline]
-        |candidate: QueryCandidate<'_, '_>| {
-            let QueryCandidate::Font(font) = candidate else {
-                return fontique::QueryStatus::Continue;
-            };
-            found = Some(font.clone());
-            fontique::QueryStatus::Stop
-        },
-    );
-
-    found
-}
-
-/// Returns `true` if `font` may be used for part of `cluster` once its data is available.
-fn in_unicode_range(font: &fontique::DeferredFont<'_>, cluster: &mut CharCluster) -> bool {
-    let mut in_range = false;
-    cluster.calculate_coverage(|ch| {
-        in_range |= font.in_unicode_range(ch);
-        false
-    });
-    in_range
 }

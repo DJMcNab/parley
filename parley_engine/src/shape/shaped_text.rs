@@ -9,13 +9,13 @@ use alloc::vec::Vec;
 use parlance::{BidiLevel, Language, NormalizedCoord, Script};
 
 use crate::{
-    CharInfo, FontInstance, Glyph,
+    CharInfo, Font, Glyph,
     itemize::{Segment, TextRange},
 };
 
 use super::{
     Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace, atom::ShapedSlice,
-    shaper::ShapeOptions,
+    cache, shaper::ShapeOptions,
 };
 
 /// Metrics that apply to the glyphs of a font.
@@ -69,9 +69,10 @@ impl FontMetrics {
         }
     }
 
-    pub(crate) fn from_harfrust_font(font_instance: &harfrust::Font, font_size: f32) -> Self {
-        let metrics = font_instance.metrics().scaled_f32(font_size);
-        let style_metrics = font_instance.style_metrics().scaled_f32(font_size);
+    /// Returns the metrics for `font` at `font_size`.
+    pub fn from_font(font: &Font, font_size: f32) -> Self {
+        let metrics = font.metrics().scaled_f32(font_size);
+        let style_metrics = font.style_metrics().scaled_f32(font_size);
 
         // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/12ee77ee00514c442bcd28f9aa9d56b708c37382/src/hb-ot-metrics.cc#L355-L372
         let fallback_decoration_size = font_size / 18.0;
@@ -117,17 +118,50 @@ impl FontMetrics {
 /// Use [`Self::run_slice`] to get a run's [`ShapedSlice`]. From there, you can interact with slices
 /// of shaped text, such as walking [atoms](crate::Atom) (e.g., [`ShapedSlice::atoms_start`]) and
 /// [graphemes](crate::Grapheme) (e.g., [`ShapedSlice::graphemes_start`]).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct ShapedText {
     runs: Vec<ShapedRun>,
     characters: Vec<Character>,
     shaped_clusters: Vec<ShapedCluster>,
     glyphs: Vec<Glyph>,
-    fonts: Vec<FontInstance>,
+    fonts: Vec<Font>,
     normalized_coords: Vec<NormalizedCoord>,
     features: Vec<harfrust::Feature>,
     /// See [`Self::has_safe_to_concat_flags`].
     pub(crate) has_safe_to_concat_flags: bool,
+}
+
+impl PartialEq for ShapedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.runs == other.runs
+            && self.characters == other.characters
+            && self.shaped_clusters == other.shaped_clusters
+            && self.glyphs == other.glyphs
+            && self.fonts.len() == other.fonts.len()
+            && self
+                .fonts
+                .iter()
+                .zip(&other.fonts)
+                .all(|(a, b)| cache::same_instance(a, b))
+            && self.normalized_coords == other.normalized_coords
+            && self.features == other.features
+            && self.has_safe_to_concat_flags == other.has_safe_to_concat_flags
+    }
+}
+
+impl core::fmt::Debug for ShapedText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShapedText")
+            .field("runs", &self.runs)
+            .field("characters", &self.characters)
+            .field("shaped_clusters", &self.shaped_clusters)
+            .field("glyphs", &self.glyphs)
+            .field("fonts_len", &self.fonts.len())
+            .field("normalized_coords", &self.normalized_coords)
+            .field("features", &self.features)
+            .field("has_safe_to_concat_flags", &self.has_safe_to_concat_flags)
+            .finish()
+    }
 }
 
 impl ShapedText {
@@ -254,7 +288,7 @@ impl ShapedText {
     ///
     /// [`ShapedRun::font_index`] indexes into this.
     #[inline(always)]
-    pub fn fonts(&self) -> &[FontInstance] {
+    pub fn fonts(&self) -> &[Font] {
         &self.fonts
     }
 
@@ -282,9 +316,7 @@ impl ShapedText {
         options: &ShapeOptions<'_>,
         char_info: &[CharInfo],
         char_style_indices: &[u16],
-        font: &FontInstance,
         glyph_buffer: &harfrust::Buffer,
-        font_instance: &harfrust::Font,
         features: &[harfrust::Feature],
     ) {
         debug_assert_eq!(
@@ -293,11 +325,11 @@ impl ShapedText {
             "The claimed character range and the text's covered byte range should agree"
         );
 
+        let font = options.font;
         let normalized_coords_range = {
             let start = self.normalized_coords.len();
             self.normalized_coords.extend(
-                font_instance
-                    .normalized_coords()
+                font.normalized_coords()
                     .iter()
                     .map(|c| NormalizedCoord::from_bits(c.to_bits())),
             );
@@ -313,15 +345,15 @@ impl ShapedText {
         let font_index = self
             .fonts
             .iter()
-            .position(|f| f == font)
+            .position(|f| cache::same_instance(f, font))
             .unwrap_or_else(|| {
                 let index = self.fonts.len();
                 self.fonts.push(font.clone());
                 index
             });
 
-        let scale_factor = options.font_size / f32::from(font_instance.units_per_em());
-        let font_metrics = FontMetrics::from_harfrust_font(font_instance, options.font_size);
+        let scale_factor = options.font_size / f32::from(font.units_per_em());
+        let font_metrics = FontMetrics::from_font(font, options.font_size);
 
         // Push all characters.
         let characters_start = self.characters.len();
@@ -360,6 +392,7 @@ impl ShapedText {
             range,
             font_size: options.font_size,
             font_index,
+            user_data: options.user_data,
             characters_range: Range::from(characters_start as u32..self.characters.len() as u32),
             shaped_clusters_range,
             glyphs_range,
@@ -383,6 +416,8 @@ pub struct ShapedRun {
     pub font_size: f32,
     /// This run's font, as an index into [`ShapedText::fonts`].
     pub font_index: usize,
+    /// Caller-defined metadata copied from [`ShapeOptions::user_data`].
+    pub user_data: u32,
     /// This run's characters, as a range into [`ShapedText::characters`].
     pub characters_range: Range<u32>,
     /// This run's shaped clusters, as a range into [`ShapedText::shaped_clusters`].
@@ -633,18 +668,14 @@ fn process_shaped_clusters<'a>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloc::{string::String, sync::Arc, vec, vec::Vec};
+    use alloc::{string::String, vec, vec::Vec};
 
     use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
-    use linebender_resource_handle::{Blob, FontData};
-    use parlance::Synthesis;
     use parley_data::Properties;
 
     use crate::{
-        Analysis, AnalysisOptions, Analyzer, FontInstance, FontInstanceRef, FontSelector,
-        RangedFeature, ShapeOptions, Shaper,
-        analysis::requires_font_coverage,
-        itemize::{Segment, TextRange},
+        Analysis, AnalysisOptions, Analyzer, ClusterCursor, Font, FontSelector, RangedFeature,
+        ShapeOptions, Shaper, analysis::requires_font_coverage, itemize::Segment,
         shape::CharCluster,
     };
 
@@ -659,15 +690,15 @@ pub(crate) mod tests {
     );
 
     pub(crate) trait SelectFont {
-        fn select_font(&mut self, cluster: &mut CharCluster) -> FontInstanceRef<'_>;
+        fn select_font(&self, cluster: &mut CharCluster) -> &Font;
     }
 
     /// Shapes everything with a single font.
-    pub(crate) struct SingleFont(pub(crate) FontInstance);
+    pub(crate) struct SingleFont(pub(crate) Font);
 
     impl SelectFont for SingleFont {
-        fn select_font(&mut self, _cluster: &mut CharCluster) -> FontInstanceRef<'_> {
-            self.0.as_ref()
+        fn select_font(&self, _cluster: &mut CharCluster) -> &Font {
+            &self.0
         }
     }
 
@@ -675,16 +706,16 @@ pub(crate) mod tests {
     /// with another, to split the text into runs at that character.
     pub(crate) struct FontForChar {
         pub(crate) ch: char,
-        pub(crate) font: FontInstance,
-        pub(crate) other_font: FontInstance,
+        pub(crate) font: Font,
+        pub(crate) other_font: Font,
     }
 
     impl SelectFont for FontForChar {
-        fn select_font(&mut self, cluster: &mut CharCluster) -> FontInstanceRef<'_> {
+        fn select_font(&self, cluster: &mut CharCluster) -> &Font {
             if cluster.chars()[0].ch == self.ch {
-                self.font.as_ref()
+                &self.font
             } else {
-                self.other_font.as_ref()
+                &self.other_font
             }
         }
     }
@@ -698,24 +729,24 @@ pub(crate) mod tests {
         fn select_font(
             &mut self,
             _segment: &Segment,
-            cluster: &mut CharCluster,
-        ) -> Option<FontInstanceRef<'_>> {
-            Some(self.fonts.select_font(cluster))
-        }
-
-        fn shape_options(
-            &mut self,
-            _segment: &Segment,
-            _run: TextRange,
-            _font: FontInstanceRef<'_>,
-        ) -> ShapeOptions<'_> {
-            ShapeOptions {
+            clusters: &mut ClusterCursor<'_>,
+        ) -> Option<ShapeOptions<'_>> {
+            let font = self.fonts.select_font(clusters.peek()?);
+            clusters.advance();
+            while let Some(next) = clusters.peek() {
+                if !core::ptr::eq(self.fonts.select_font(next), font) {
+                    break;
+                }
+                clusters.advance();
+            }
+            Some(ShapeOptions {
+                font,
+                user_data: 0,
                 font_size: 32.0,
                 point_size: 32.0,
                 language: None,
                 features: self.run_features.next().copied().unwrap_or_default(),
-                variations: &[],
-            }
+            })
         }
     }
 
@@ -735,11 +766,8 @@ pub(crate) mod tests {
         analysis
     }
 
-    pub(crate) fn font_instance(font_data: &'static [u8]) -> FontInstance {
-        FontInstance {
-            font: FontData::new(Blob::new(Arc::new(font_data)), 0),
-            synthesis: Synthesis::default(),
-        }
+    pub(crate) fn font_instance(font_data: &'static [u8]) -> Font {
+        Font::new(font_data, 0).unwrap()
     }
 
     fn shape_with_font(text: &str, font_data: &'static [u8]) -> ShapedText {

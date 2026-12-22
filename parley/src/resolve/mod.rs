@@ -14,14 +14,12 @@ use super::style::{
     Brush, FontFamily, FontFamilyName, FontFeature, FontFeatures, FontStyle, FontVariation,
     FontVariations, FontWeight, FontWidth, StyleProperty,
 };
-use crate::font::FontContext;
+use crate::font::Family;
 use crate::style::TextStyle;
 use crate::{CollapsedSpace, TextSpacingTrim, TextWrapMode, WhiteSpaceCollapse, WordBreak};
 use crate::{LineBreak, LineHeight, OverflowWrap, VerticalAlign, layout};
-use core::borrow::Borrow;
 use core::range::Range;
-use fontique::FamilyId;
-use fontique::Language;
+use parlance::Language;
 
 /// Style with an associated range.
 #[derive(Debug, Clone)]
@@ -44,10 +42,17 @@ struct RangedProperty<B: Brush> {
 }
 
 /// Handle for a managed property.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub(crate) struct Resolved<T> {
     index: usize,
     _phantom: core::marker::PhantomData<T>,
+}
+
+impl<T> Copy for Resolved<T> {}
+impl<T> Clone for Resolved<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T> Default for Resolved<T> {
@@ -56,12 +61,6 @@ impl<T> Default for Resolved<T> {
             index: !0,
             _phantom: core::marker::PhantomData,
         }
-    }
-}
-
-impl<T> Resolved<T> {
-    pub(crate) fn id(&self) -> usize {
-        self.index
     }
 }
 
@@ -121,10 +120,10 @@ impl<T: Clone + PartialEq> Cache<T> {
 /// Context for managing dynamic properties during layout.
 #[derive(Clone, Default)]
 pub(crate) struct ResolveContext {
-    families: Cache<FamilyId>,
+    families: Cache<Family>,
     variations: Cache<FontVariation>,
     features: Cache<FontFeature>,
-    tmp_families: Vec<FamilyId>,
+    tmp_families: Vec<Family>,
     tmp_variations: Vec<FontVariation>,
     tmp_features: Vec<FontFeature>,
 }
@@ -132,13 +131,12 @@ pub(crate) struct ResolveContext {
 impl ResolveContext {
     pub(crate) fn resolve_property<B: Brush>(
         &mut self,
-        fcx: &mut FontContext,
         property: &StyleProperty<'_, B>,
         scale: f32,
     ) -> ResolvedProperty<B> {
         use ResolvedProperty::*;
         match property {
-            StyleProperty::FontFamily(value) => FontFamily(self.resolve_font_family(fcx, value)),
+            StyleProperty::FontFamily(value) => FontFamily(self.resolve_font_family(value)),
             StyleProperty::FontSize(value) => FontSize(*value * scale),
             StyleProperty::FontWidth(value) => FontWidth(*value),
             StyleProperty::FontStyle(value) => FontStyle(*value),
@@ -173,13 +171,12 @@ impl ResolveContext {
 
     pub(crate) fn resolve_entire_style_set<B: Brush>(
         &mut self,
-        fcx: &mut FontContext,
         raw_style: &TextStyle<'_, '_, B>,
         scale: f32,
     ) -> ResolvedStyle<B> {
         ResolvedStyle {
             parent: 0,
-            font_family: self.resolve_font_family(fcx, &raw_style.font_family),
+            font_family: self.resolve_font_family(&raw_style.font_family),
             font_size: raw_style.font_size * scale,
             font_width: raw_style.font_width,
             font_style: raw_style.font_style,
@@ -215,55 +212,16 @@ impl ResolveContext {
     }
 
     /// Resolves a `font-family` value.
-    pub(crate) fn resolve_font_family(
-        &mut self,
-        fcx: &mut FontContext,
-        value: &FontFamily<'_>,
-    ) -> Resolved<FamilyId> {
+    pub(crate) fn resolve_font_family(&mut self, value: &FontFamily<'_>) -> Resolved<Family> {
         self.tmp_families.clear();
         match value {
-            FontFamily::Source(source) => {
-                for family in FontFamilyName::parse_css_list(source).map_while(Result::ok) {
-                    match family {
-                        FontFamilyName::Named(name) => {
-                            if let Some(family) = fcx.collection.family_by_name(&name) {
-                                self.tmp_families.push(family.id());
-                            }
-                        }
-                        FontFamilyName::Generic(family) => {
-                            self.tmp_families
-                                .extend(fcx.collection.generic_families(family));
-                        }
-                    }
-                }
-            }
-            FontFamily::Single(family) => match family {
-                FontFamilyName::Named(name) => {
-                    if let Some(family) = fcx.collection.family_by_name(name) {
-                        self.tmp_families.push(family.id());
-                    }
-                }
-                FontFamilyName::Generic(family) => {
-                    self.tmp_families
-                        .extend(fcx.collection.generic_families(*family));
-                }
-            },
-            FontFamily::List(families) => {
-                let families: &[FontFamilyName<'_>] = families.borrow();
-                for family in families {
-                    match family {
-                        FontFamilyName::Named(name) => {
-                            if let Some(family) = fcx.collection.family_by_name(name) {
-                                self.tmp_families.push(family.id());
-                            }
-                        }
-                        FontFamilyName::Generic(family) => {
-                            self.tmp_families
-                                .extend(fcx.collection.generic_families(*family));
-                        }
-                    }
-                }
-            }
+            FontFamily::Source(source) => self.tmp_families.extend(
+                FontFamilyName::parse_css_list(source)
+                    .map_while(Result::ok)
+                    .map(|f| Family::from(&f)),
+            ),
+            FontFamily::Single(name) => self.tmp_families.push(Family::from(name)),
+            FontFamily::List(names) => self.tmp_families.extend(names.iter().map(Family::from)),
         }
         let resolved = self.families.insert(&self.tmp_families);
         self.tmp_families.clear();
@@ -321,7 +279,7 @@ impl ResolveContext {
     }
 
     /// Returns the list of font families for the specified handle.
-    pub(crate) fn stack(&self, stack: Resolved<FamilyId>) -> Option<&[FamilyId]> {
+    pub(crate) fn stack(&self, stack: Resolved<Family>) -> Option<&[Family]> {
         self.families.get(stack)
     }
 
@@ -350,7 +308,7 @@ impl ResolveContext {
 #[derive(Clone, PartialEq)]
 pub(crate) enum ResolvedProperty<B: Brush> {
     /// `font-family`.
-    FontFamily(Resolved<FamilyId>),
+    FontFamily(Resolved<Family>),
     /// Font size.
     FontSize(f32),
     /// Font width.
@@ -414,7 +372,7 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     /// itself).
     pub(crate) parent: u16,
     /// `font-family`.
-    pub(crate) font_family: Resolved<FamilyId>,
+    pub(crate) font_family: Resolved<Family>,
     /// Font size.
     pub(crate) font_size: f32,
     /// Font width.

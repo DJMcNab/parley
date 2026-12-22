@@ -6,8 +6,8 @@ use crate::{
     WhiteSpaceCollapse, WordBreak,
 };
 use alloc::{vec, vec::Vec};
-use fontique::FontWeight;
 use icu_properties::props::Script;
+use parlance::FontWeight;
 
 /// Whether we have complex script dictionaries compiled-in, which ICU4X then uses for segmentation.
 const HAS_DICTIONARIES: bool = cfg!(feature = "complex-scripts");

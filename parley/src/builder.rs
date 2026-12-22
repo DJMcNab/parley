@@ -47,15 +47,15 @@ impl BuilderOptions<'_> {
 pub struct RangedBuilder<'a, B: Brush> {
     pub(crate) options: BuilderOptions<'a>,
     pub(crate) lcx: &'a mut LayoutContext<B>,
-    pub(crate) fcx: &'a mut FontContext,
+    pub(crate) fcx: &'a FontContext,
 }
 
 impl<'b, B: Brush> RangedBuilder<'b, B> {
     pub fn push_default<'a>(&mut self, property: impl Into<StyleProperty<'a, B>>) {
-        let resolved =
-            self.lcx
-                .rcx
-                .resolve_property(self.fcx, &property.into(), self.options.scale);
+        let resolved = self
+            .lcx
+            .rcx
+            .resolve_property(&property.into(), self.options.scale);
         self.lcx.ranged_style_builder.push_default(resolved);
     }
 
@@ -64,10 +64,10 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
         property: impl Into<StyleProperty<'a, B>>,
         range: impl RangeBounds<usize>,
     ) {
-        let resolved =
-            self.lcx
-                .rcx
-                .resolve_property(self.fcx, &property.into(), self.options.scale);
+        let resolved = self
+            .lcx
+            .rcx
+            .resolve_property(&property.into(), self.options.scale);
         self.lcx.ranged_style_builder.push(resolved, range);
     }
 
@@ -158,7 +158,7 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
 pub struct StyleRunBuilder<'a, B: Brush> {
     pub(crate) options: BuilderOptions<'a>,
     pub(crate) lcx: &'a mut LayoutContext<B>,
-    pub(crate) fcx: &'a mut FontContext,
+    pub(crate) fcx: &'a FontContext,
     pub(crate) cursor: usize,
 }
 
@@ -189,10 +189,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
         style: TextStyle<'family, 'settings, B>,
         parent: Option<u16>,
     ) -> u16 {
-        let mut resolved =
-            self.lcx
-                .rcx
-                .resolve_entire_style_set(self.fcx, &style, self.options.scale);
+        let mut resolved = self
+            .lcx
+            .rcx
+            .resolve_entire_style_set(&style, self.options.scale);
         if let Some(parent_style_index) = parent {
             assert!(
                 usize::from(parent_style_index) < self.lcx.style_table.len(),
@@ -254,10 +254,7 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
                 None
             };
         for property in properties {
-            let resolved_prop =
-                self.lcx
-                    .rcx
-                    .resolve_property(self.fcx, &property, self.options.scale);
+            let resolved_prop = self.lcx.rcx.resolve_property(&property, self.options.scale);
             let current = modified
                 .as_ref()
                 .unwrap_or(&self.lcx.style_table[usize::from(base_style_index)]);
@@ -384,11 +381,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
             // This is reachable for empty text. In this case, the layout still needs a style and an
             // empty style run, e.g. to size a cursor.
             if self.lcx.style_table.is_empty() {
-                let style = self.lcx.rcx.resolve_entire_style_set(
-                    self.fcx,
-                    &TextStyle::default(),
-                    self.options.scale,
-                );
+                let style = self
+                    .lcx
+                    .rcx
+                    .resolve_entire_style_set(&TextStyle::default(), self.options.scale);
                 self.lcx.style_table.push(style);
             }
             self.lcx.style_runs.push(StyleRun {
@@ -411,7 +407,7 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
 pub struct TreeBuilder<'a, B: Brush> {
     pub(crate) options: BuilderOptions<'a>,
     pub(crate) lcx: &'a mut LayoutContext<B>,
-    pub(crate) fcx: &'a mut FontContext,
+    pub(crate) fcx: &'a FontContext,
 }
 
 impl<'b, B: Brush> TreeBuilder<'b, B> {
@@ -419,7 +415,7 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
         let resolved = self
             .lcx
             .rcx
-            .resolve_entire_style_set(self.fcx, &style, self.options.scale);
+            .resolve_entire_style_set(&style, self.options.scale);
         self.lcx.tree_style_builder.push_style_span(resolved);
     }
 
@@ -430,13 +426,11 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
         's: 'iter,
         B: 'iter,
     {
-        self.lcx
-            .tree_style_builder
-            .push_style_modification_span(properties.into_iter().map(|p| {
-                self.lcx
-                    .rcx
-                    .resolve_property(self.fcx, p, self.options.scale)
-            }));
+        self.lcx.tree_style_builder.push_style_modification_span(
+            properties
+                .into_iter()
+                .map(|p| self.lcx.rcx.resolve_property(p, self.options.scale)),
+        );
     }
 
     pub fn pop_style_span(&mut self) {
@@ -563,7 +557,7 @@ fn build_into_layout<B: Brush>(
     layout: &mut Layout<B>,
     text: &str,
     lcx: &mut LayoutContext<B>,
-    fcx: &mut FontContext,
+    fcx: &FontContext,
     options: BuilderOptions<'_>,
 ) {
     if text.is_empty() && lcx.style_runs.is_empty() {
@@ -682,6 +676,7 @@ fn build_into_layout<B: Brush>(
             &lcx.analysis,
             &lcx.char_style_indices,
             &mut lcx.scx,
+            &mut lcx.instances,
             text,
             layout,
             &mut lcx.features_scratch,
@@ -692,7 +687,7 @@ fn build_into_layout<B: Brush>(
         &lcx.rcx,
         fcx,
         &lcx.style_table,
-        &mut lcx.scx,
+        &mut lcx.instances,
         options.quantize,
         &mut layout.data.style_metrics,
     );

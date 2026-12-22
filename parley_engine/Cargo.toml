@@ -34,12 +34,12 @@ parley_data = { workspace = true }
 parley_emoji = { workspace = true }
 
 harfrust = { workspace = true }
+read-fonts = { workspace = true }
 icu_locale_core = { workspace = true }
 icu_normalizer = { workspace = true, features = ["compiled_data"] }
 icu_properties = { workspace = true, features = ["compiled_data"] }
 icu_provider = { workspace = true }
 icu_segmenter = { workspace = true, features = ["compiled_data"] }
-linebender_resource_handle = { workspace = true }
 
 [lints]
 workspace = true
